@@ -284,11 +284,12 @@ const READ_ONLY_SUB = {
 // key in some other folder.
 const FILE_ARGS = new Set(['ls', 'mv', 'cp', 'ditto', 'open', 'stat', 'file', 'mdls']);
 // The one line a .key passes in (see checkSimple): one of FILE_ARGS, then words split by plain spaces, each made only of
-// PLAIN characters (letters, digits, . _ / -; a ~ only alone or as ~/ in front), plainly or quoted whole ('...' or
-// "...", where a space may be too, and in "..." an apostrophe), then 2>&1 or 2>/dev/null at the end. So no ; & | ( ) { }
+// PLAIN characters (letters, digits, . _ / -; a ~ only alone or as ~/ in front, a drive like C:/ only in front),
+// plainly or quoted whole ('...' or "...", where a space may be too, and in "..." an apostrophe), then 2>&1 or
+// 2>/dev/null at the end. So no ; & | ( ) { }
 // < > # * ? [ = $ \ + , : @ % or new line: nothing runs before it or around it, no folder change, no variable, alias,
 // function or wildcard, and every word is the word the shell passes on.
-const SIMPLE = /^(?:ls|mv|cp|ditto|open|stat|file|mdls)(?: +(?:~\/[\p{L}\p{N}\p{M}_.\/-]*|~|[\p{L}\p{N}\p{M}_.\/-]+|'[\p{L}\p{N}\p{M}_.\/ -]+'|"[\p{L}\p{N}\p{M}_.\/ '-]+"))*(?: +2>(?:&1|\/dev\/null))*$/u;
+const SIMPLE = /^(?:ls|mv|cp|ditto|open|stat|file|mdls)(?: +(?:~\/[\p{L}\p{N}\p{M}_.\/-]*|~|(?:[A-Za-z]:\/)?[\p{L}\p{N}\p{M}_.\/-]+|'(?:[A-Za-z]:\/)?[\p{L}\p{N}\p{M}_.\/ -]+'|"(?:[A-Za-z]:\/)?[\p{L}\p{N}\p{M}_.\/ '-]+"))*(?: +2>(?:&1|\/dev\/null))*$/u;
 // A word the shell passes on as written, so the path checked is the file it opens: no $ ` \ %, no .. (after a link
 // that is somewhere else), no space at either end; quoted, no ~ in front (only an unquoted ~/ means home); unquoted,
 // no braces, parentheses or other ~, and no wildcards unless `glob`.
@@ -367,7 +368,7 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   // copied to, with nothing there yet. mv, cp and ditto must name every file and folder that way. Anything else with a
   // .key in it is blocked as before.
   const raw = opts.simple ? (text.match(WORD) ?? []).slice(ws.length - args.length) : [];
-  const full = (w) => { const s = w.replace(/^(['"])([\s\S]*)\1$/, '$2'); return asWritten(w) && (isAbs(s) || s === w && s.startsWith('~/')); };
+  const full = (w) => { const s = w.replace(/^(['"])([\s\S]*)\1$/, '$2'); return asWritten(w) && (s.startsWith('/') || process.platform === 'win32' && isAbs(s) || s === w && s.startsWith('~/')); };
   const files = !!opts.simple && FILE_ARGS.has(name) && raw.length === args.length && !(['mv', 'cp'].includes(name) && args.some((a) => /^(-[a-zA-Z]*t|--t)/.test(a)))
     && (!['mv', 'cp', 'ditto'].includes(name) || raw.every((w) => w.startsWith('-') || /^2>/.test(w) || full(w)));
   const asIs = (i) => files && full(raw[i] ?? '');
@@ -466,13 +467,13 @@ const redirectTargets = (text) => [...text.matchAll(/(?:^|[^>])>{1,2}(?!&)\s*("[
 //   these pass: HOME, TMPDIR, USER, LOGNAME, SHELL and PATH (known folders and names, unless the line sets them), and a
 //   wildcard of * and ? among PLAIN characters (no variable: $HOME/* isn't expanded here), which only matches files
 //   that are there: each one is checked as on main (see globHits), and a .key among them is blocked;
-// - or a word with .k or ke in it holds anything but PLAIN characters (letters, digits, . _ / -, a ~/ in front, and in
-//   quotes a space; see SIMPLE), or reads differently after NFKC (the Kelvin sign is a k). Its letters, digits and dots
+// - or a word with .k or ke in it holds anything but PLAIN characters (letters, digits, . _ / -, a ~/ or a drive like
+//   C:/ in front, and in quotes a space; see SIMPLE), or reads differently after NFKC (the Kelvin sign is a k). Its letters, digits and dots
 //   are read without quotes, backslashes or signs, so server.k''ey and server.k\ey count too.
 // grep, egrep, fgrep, rg, jq and sed patterns quoted whole, with nothing in them the shell changes (grep "event.key,",
 // jq 'select(.key=="x")'), are code text, not names: they are left to the checks above, as on main.
 const KNOWN_VAR = /\$(?:\{(HOME|TMPDIR|USER|LOGNAME|SHELL|PATH)\}|(HOME|TMPDIR|USER|LOGNAME|SHELL|PATH))(?=$|[/"])/g;
-const PLAIN_WORD = /^(?:(?:~\/|~$)?[\p{L}\p{N}\p{M}_.\/-]*|'[\p{L}\p{N}\p{M}_.\/ -]*'|"[\p{L}\p{N}\p{M}_.\/ '-]*")$/u;
+const PLAIN_WORD = /^(?:(?:~\/|~$|[A-Za-z]:\/)?[\p{L}\p{N}\p{M}_.\/-]*|'(?:[A-Za-z]:\/)?[\p{L}\p{N}\p{M}_.\/ -]*'|"(?:[A-Za-z]:\/)?[\p{L}\p{N}\p{M}_.\/ '-]*")$/u;
 const INERT = /^[\p{L}\p{N}\p{M}_.\/+,:@%=-]*$/u;
 const GLOB = /^(?:~\/)?[\p{L}\p{N}\p{M}_.\/*?-]*$/u;
 const REDIRECT = /^(?:\d?>{1,2}|<|\d?>&\d|&>{1,2}|\d?>{1,2}\/dev\/null|&>\/dev\/null)$/;
