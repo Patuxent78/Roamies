@@ -602,7 +602,8 @@ console.log('safety loophole tests: passed');
   put('server.key', pem); put('keys/Talk.key', pem); put('~/Talk.key', pem); put('empty.key', ''); put('server.pem', pem); put('deck.pem', talk); put('deck.p12', talk);
   put('photos.key', zip(['DCIM/1.jpg'])); put('nested.key', zip(['Data/Index/Document.iwa'])); put('cut.key', talk.subarray(0, 64));
   put('folder.key/readme.txt', 'x'); put('.ssh/Talk.key', talk); put('Library/Containers/com.apple.iWork.Keynote/Data/Talk.key', talk);
-  put('keys/Q3 Review (final).KEY', pem); put('Archive/Talk.key', talk);
+  put('keys/Q3 Review (final).KEY', pem); put('Archive/Talk.key', talk); put('prod Talk.key', pem);
+  fs.mkdirSync(nodePath.join(home, 'Fake.key/Index'), { recursive: true }); // a folder anyone can make: not a package
   let links = true; // Windows may not allow symlinks without extra rights: those cases are skipped there
   try {
     fs.symlinkSync(nodePath.join(home, 'server.key'), nodePath.join(home, 'link.key'));
@@ -613,7 +614,7 @@ console.log('safety loophole tests: passed');
   const bad = [];
   const check = (label, fn, table) => { for (const [x, want] of table) { const v = fn(x); if (v.level !== want) bad.push(`${label}: ${JSON.stringify(x)} → ${v.level} (${v.reason}), wanted ${want}`); } };
   check('keynote read', (p) => checkRead(p, home), [
-    ['~/Talk.key', SAFE], ['~/Talks/Q3 Review (final).KEY', SAFE], ['~/Old.key', SAFE], ['~/Older.key', SAFE],
+    ['~/Talk.key', SAFE], ['~/Talks/Q3 Review (final).KEY', SAFE], ['~/Old.key', SAFE], ['~/Older.key', SAFE], ['~/Fake.key', BLOCK],
     ['~/server.key', BLOCK], ['~/empty.key', BLOCK], ['~/photos.key', BLOCK], ['~/nested.key', BLOCK], ['~/cut.key', BLOCK], ['~/folder.key', BLOCK],
     ['~/missing.key', BLOCK], ['~/missing.KEY', BLOCK], ['~/.ssh/Talk.key', BLOCK], ['~/Library/Containers/com.apple.iWork.Keynote/Data/Talk.key', BLOCK],
     // The other key files are blocked as before, even shaped like a presentation.
@@ -622,6 +623,9 @@ console.log('safety loophole tests: passed');
   ]);
   check('keynote write', (p) => checkWrite(p, home, { exists: fs.existsSync(nodePath.join(home, p.slice(2))) }), [
     ['~/Talk.key', ASK], ['~/new.key', BLOCK], ['~/server.key', BLOCK], ['~/empty.key', BLOCK],
+    // Inside a folder named .key needs a yes: a fake package can't be made without one.
+    ['~/Docs/server.key/Index/Document.iwa', ASK], ['~/Fake.key/Index/Document.iwa', ASK], ['~/Older.key/Index/Slide-2.iwa', ASK],
+    ['~/Docs/server.key/../notes.txt', ASK], ['~/Docs/notes.txt', SAFE],
   ]);
   // The open tool and file links in replies go by checkRead: a presentation isn't refused as a key, a key still is.
   // (Temp folders are system paths to checkOpen on macOS, so for presentations only the reason is compared.)
@@ -655,7 +659,29 @@ console.log('safety loophole tests: passed');
     ['{ cd ~/keys; cp Talk.key /tmp/x; }', BLOCK], ['bash -c "cd ~/keys && cp Talk.key /tmp/x"', BLOCK],
     // A cd the shell refuses (one word too many) leaves it in ~/keys.
     ['cd ~/keys; cd ~ x; cp Talk.key /tmp/x', BLOCK],
+    // A cd the shell may not run, or runs in a subshell, isn't followed (Q3 Review (final).KEY in ~/keys is a key, in
+    // ~/Talks a presentation); nor a bare name, which CDPATH can send elsewhere.
+    ['cd ~/keys || cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', BLOCK], ['cd ~/keys || cd ~/Talks && cp "Q3 Review (final).KEY" /tmp/x', BLOCK],
+    ['cd Talks && cp "Q3 Review (final).KEY" /tmp/x', BLOCK], ['cd ./Talks && cp "Q3 Review (final).KEY" /tmp/x', ASK],
+    // A backslash: to the shell `prod\ Talk.key` is the key "prod Talk.key", not the presentation Talk.key.
+    ['cp prod\\ Talk.key /tmp/x', BLOCK], ['ls -la prod\\ Talk.key', BLOCK],
+    // Making a folder inside a folder named .key needs a yes (also with a .. after it).
+    ['mkdir -p ~/Docs/server.key/Index', ASK], ['mkdir -p ~/Docs/x.key/Index/../../y', ASK], ['echo hi > ~/Fake.key/Index/Document.iwa', ASK],
+    ['mkdir -p ~/Docs/y ~/.ssh/z', BLOCK], ['mkdir -p ~/Docs/x.key/Index ~/.ssh/z', BLOCK],
+    // ditto puts a folder's contents into a folder that's there (cp -R does with a /): it could overwrite a key.
+    ['ditto ~/Older.key ~/keys', BLOCK], ['ditto ~/Older.key ~/keys/', BLOCK], ['cp -R ~/Older.key/ ~/keys', BLOCK], ['ditto ~/Older.key ~/Talks/Copy.key', ASK],
+    ['cp -R ~/Older.key ~/Archive', ASK],
     ...(links ? [['cp ~/link.key /tmp/x', BLOCK], ['cp ~/Talk.key ~/dangling.key', BLOCK], ['mv ~/alias.key ~/Talks/', ASK]] : []),
+  ]);
+  // Started in ~/keys: a cd in the background, in a pipe or after && or || may leave the shell there.
+  check('keynote commands from ~/keys', (x) => classifyCommand(x, home, { exists: fs.existsSync, cwd: nodePath.join(home, 'keys') }), [
+    ['cd ~/Talks & cp "Q3 Review (final).KEY" /tmp/x', BLOCK], ['cd ~/Talks | cp "Q3 Review (final).KEY" /tmp/x', BLOCK],
+    ['true || cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', BLOCK], ['false && cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', BLOCK],
+    ['cd ~/Talks || true; cp "Q3 Review (final).KEY" /tmp/x', BLOCK], ['alias cd=true; cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', BLOCK],
+    ['cp "Q3 Review (final).KEY" /tmp/x', BLOCK],
+    // A plain cd, joined by ; && or a new line, is followed.
+    ['cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', ASK], ['cd ~/Talks && cp "Q3 Review (final).KEY" /tmp/x', ASK],
+    ['cd ~/Talks\ncp "Q3 Review (final).KEY" /tmp/x', ASK], ['ls; cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', ASK],
   ]);
   // The key a copy would overwrite is named.
   if (!/keys\/Q3 Review \(final\)\.KEY/.test(classifyCommand('cp ~/Talks/* ~/keys/', home).reason)) bad.push('the key cp would overwrite is not named');
