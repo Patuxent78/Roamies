@@ -719,19 +719,21 @@ console.log('safety loophole tests: passed');
       ['cp prod\u00a0Talk.key ~/out/notes.txt', BLOCK], ['cp prod\u000bTalk.key ~/out/notes.txt', BLOCK], // C1 no-break space, C2 vertical tab
       [`cp ${H}/work/prod\u00a0Talk.key ~/out/notes.txt`, BLOCK], [`cp "${H}/work/prod\u00a0Talk.key" ~/out/notes.txt`, BLOCK],
       [`cp ${H}/work/prod\u000bTalk.key ~/out/notes.txt`, BLOCK],
-      // Quotes glued to a word or empty, and $'...': the shell reads another name than the words here, so a yes first
-      // (main lets these through or asks).
-      ["cp server.ke''y ~/out/notes.txt", ASK], [`cp ~/keys/serv"er.key" ~/out/notes.txt`, ASK], ["cp $'prod Talk.key' ~/out/notes.txt", ASK],
-      // A fake package: a folder made through quotes, a file put in it (a yes first), or a folder renamed to .key.
-      ['mkdir -p ~/d/serv"er.key"/Index', ASK], ['echo x > ~/d/serv"er.key"/Index.zip', ASK], ['mkdir -p ~/d/server.key/Index', ASK],
+      // Quotes glued to a word or empty, and $'...': the shell reads a .key name the words here don't show, so blocked.
+      ["cp server.ke''y ~/out/notes.txt", BLOCK], [`cp ~/keys/serv"er.key" ~/out/notes.txt`, BLOCK], ["cp $'prod Talk.key' ~/out/notes.txt", BLOCK],
+      // A fake package: a folder made through quotes (blocked), a file put in it (a yes first), or a folder renamed to .key.
+      ['mkdir -p ~/d/serv"er.key"/Index', BLOCK], ['echo x > ~/d/serv"er.key"/Index.zip', BLOCK], ['mkdir -p ~/d/server.key/Index', ASK],
       ['echo x > ~/d/server.key/Index.zip', ASK], ['mv ~/d/foo ~/d/Fake2.key', BLOCK], ['cp -R ~/d/foo ~/d/Fake2.key', BLOCK],
     ]);
     // A package whose Index.zip is a link (to a key) isn't one.
     if (links) {
       fs.mkdirSync(nodePath.join(home, 'd/LinkPkg.key'), { recursive: true }); fs.symlinkSync(nodePath.join(home, 'keys/server.key'), nodePath.join(home, 'd/LinkPkg.key/Index.zip'));
       fs.symlinkSync(nodePath.join(home, 'Older.key'), nodePath.join(home, 'd/plainlink'));
+      // nor one whose Index folder is a link (to a folder with a Document.iwa in it).
+      fs.mkdirSync(nodePath.join(home, 'd/idx'), { recursive: true }); fs.writeFileSync(nodePath.join(home, 'd/idx/Document.iwa'), 'x');
+      fs.mkdirSync(nodePath.join(home, 'd/LinkIdx.key')); fs.symlinkSync(nodePath.join(home, 'd/idx'), nodePath.join(home, 'd/LinkIdx.key/Index'), 'dir');
       check('link package', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [['cp -RL ~/d/LinkPkg.key ~/out/copy', BLOCK], ['ls ~/d/LinkPkg.key', BLOCK],
-        ['ditto ~/d/plainlink ~/keys', BLOCK], ['cp -R ~/d/plainlink/ ~/keys', BLOCK]]);
+        ['ditto ~/d/plainlink ~/keys', BLOCK], ['cp -R ~/d/plainlink/ ~/keys', BLOCK], ['ls ~/d/LinkIdx.key', BLOCK]]);
     }
     // Real presentations by full path still work: looked at, opened, moved and copied.
     check('keynote by full path', (x) => classifyCommand(x, home, { exists: fs.existsSync, cwd: nodePath.join(home, 'work') }), [
@@ -747,49 +749,47 @@ console.log('safety loophole tests: passed');
     for (const p of ['~/Desktop/Deck.key', '~/Desktop/My Deck.key']) if (checkRead(p, home).level !== SAFE) bad.push(`read ${p} is not safe`);
     fs.writeFileSync(root, pemRoot);
   }
-  // Third and fourth reviews: names the shell builds (bash and zsh) with a variable, $(...), backticks, <(...), braces,
-  // glued quotes, $'...', zsh's modifiers, $~ and glob qualifiers, or names xargs reads. ~/server.key is a key. These
-  // ask: a line main allows or asks about is never blocked for this, and main lets most of these through. Blocked only
-  // where main blocks too (a word that ends in .key, an ~/.ssh file).
+  // Names the shell builds (bash and zsh): glued or empty quotes, a backslash, $'...', a variable, $(...), backticks,
+  // <(...), braces, wildcards, zsh's modifiers, $~ and glob qualifiers. ~/server.key is a key. A word that can end in
+  // .key with a character written in it (or a gap whose code spells one) is blocked, in any command; a gap alone that
+  // could be any name asks; a word that can't end in .key gets main's verdict.
   check('built names', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [
-    ['cat ~/server.ke${Z}y', ASK], ['cat ~/server.ke$Z', ASK], ['cat ~/server.k$Z', ASK], ['cat ~/server.$Z', ASK], ['cat ~/server.${Z:-key}', ASK],
-    ['cat ~/server${Z}.key', BLOCK], ['cat ~/server.k${Z}ey', ASK], ['cat ~/server.KE${Z}Y', ASK], ['cat "$HOME/server.ke${Z}y"', ASK], ['cat ~/server.ke"$Z"', ASK],
-    ['cat ~/server.ke$(echo y)', ASK], ['cat ~/server$(printf .k)ey', ASK], ['cat ~/server.ke`echo y`', ASK], ['cat ~/server`echo .ke`y', ASK],
-    ['cat ~/server$(printf %s .key)', ASK], ['cat <(cat ~/server.key)', ASK], ['cat ~/server.ke$((1))y', ASK], ['cat ~/server.ke$1y', ASK],
-    ['cat ~/server.{key,txt}', ASK], ['cat ~/server.{txt,key}', ASK], ['cat ~/server.k{e,x}y', ASK], ['cat ~/server{.k,.t}ey', ASK],
-    ['cat ~/server.ke{x..z}', ASK], ['cat ~/server.k{a,{e,i}}y', ASK], ['cp ~/server.{key,txt} /tmp/x', ASK], ['cat ~/.ssh/id_{rsa,ed25519}', BLOCK],
+    ['cat ~/server.ke${Z}y', BLOCK], ['cat ~/server.ke$Z', BLOCK], ['cat ~/server.k$Z', BLOCK], ['cat ~/server.$Z', BLOCK], ['cat ~/server.${Z:-key}', BLOCK],
+    ['cat ~/server${Z}.key', BLOCK], ['cat ~/server.k${Z}ey', BLOCK], ['cat ~/server.KE${Z}Y', BLOCK], ['cat "$HOME/server.ke${Z}y"', BLOCK], ['cat ~/server.ke"$Z"', BLOCK],
+    ['cat ~/server.ke$(echo y)', BLOCK], ['cat ~/server$(printf .k)ey', BLOCK], ['cat ~/server.ke`echo y`', BLOCK], ['cat ~/server`echo .ke`y', BLOCK],
+    ['cat ~/server$(printf %s .key)', BLOCK], ['cat <(cat ~/server.key)', BLOCK], ['cat ~/server.ke$1y', BLOCK], ['cat ~/$F:s/txt/key/', BLOCK],
+    ['cat ~/server.{key,txt}', BLOCK], ['cat ~/server.{txt,key}', BLOCK], ['cat ~/server.k{e,x}y', BLOCK], ['cat ~/server{.k,.t}ey', BLOCK],
+    ['cat ~/server.ke{x..z}', BLOCK], ['cat ~/server.k{a,{e,i}}y', BLOCK], ['cp ~/server.{key,txt} /tmp/x', BLOCK], ['cat ~/.ssh/id_{rsa,ed25519}', BLOCK],
     // $'...' spells a name with escapes.
-    [String.raw`cat ~/server$'\x2ekey'`, ASK], [String.raw`cat ~/server$'\056key'`, ASK], [String.raw`cat ~/server.ke$'\x79'`, ASK],
-    [String.raw`cat ~/.ssh/id_rs$'\x61'`, BLOCK], [String.raw`cat ~/server$'.key'`, ASK], [String.raw`echo $'\x41'`, ASK],
-    [`cat "a'b" ~/server.ke\${Z}y "c'd"`, ASK], [`cat "a'b" <(cat ~/server.key) "c'd"`, ASK],
-    ['Z=y; cat ~/server.ke$Z', ASK], ['bash -c "cat ~/server.ke\${Z}y"', ASK], ['zsh -c "cat ~/server.{key,txt}"', ASK],
-    // zsh: modifiers on $F, $~F, and a glob qualifier that names another file.
-    ['cat $F:r', ASK], ['cat ~/$F:s/txt/key/', ASK], ['cat ${~F}', ASK], ['cat ~/notes.txt(e:REPLY=~/server.key:)', ASK], ['cat ~/notes.txt(e:REPLY=$F:)', ASK],
-    // Glued quotes.
-    ['cat ~/server.ke"y"', ASK], ["cat ~/server.k'e'y", ASK], ['cat ~/"server".key', BLOCK], ["cat ~/server.ke''y", ASK], ["cat ~/server.ke'y'$Z", ASK],
-    // Its value could be any name.
+    [String.raw`cat ~/server$'\x2ekey'`, BLOCK], [String.raw`cat ~/server$'\056key'`, BLOCK], [String.raw`cat ~/server.ke$'\x79'`, BLOCK],
+    [String.raw`cat ~/.ssh/id_rs$'\x61'`, BLOCK], [String.raw`cat ~/server$'.key'`, BLOCK],
+    [`cat "a'b" ~/server.ke\${Z}y "c'd"`, BLOCK], [`cat "a'b" <(cat ~/server.key) "c'd"`, BLOCK],
+    ['Z=y; cat ~/server.ke$Z', BLOCK], ['bash -c "cat ~/server.ke\${Z}y"', BLOCK], ['zsh -c "cat ~/server.{key,txt}"', BLOCK],
+    // zsh glob qualifiers, also one that names another file.
+    ['cat ~/notes.txt(e:REPLY=~/server.key:)', BLOCK], ["cat ~/notes.txt(e:'REPLY=~/server.ke${Z}y':)", BLOCK], ['cat ~/server.key(.)', BLOCK],
+    // Glued or empty quotes, and a backslash (also at the end, where zsh may join the next line).
+    ['cat ~/server.ke"y"', BLOCK], ["cat ~/server.k'e'y", BLOCK], ['cat ~/"server".key', BLOCK], ["cat ~/server.ke''y", BLOCK], ["cat ~/server.ke'y'$Z", BLOCK],
+    ["cat ~/certs/server.ke''y", BLOCK], ['cat ~/server.k\\ey', BLOCK], ['cat ~/server.key\\', BLOCK],
+    // In any command, and where the shell reads the line again (eval, sh -c, $(...), a variable the line sets).
+    ["grep x ~/server.ke''y", BLOCK], ['cp ~/server.k\\ey /tmp/x', BLOCK], ["F=~/server.ke''y; cat $F", BLOCK], ['eval "cat ~/server.ke\'\'y"', BLOCK],
+    ["cat $(echo ~/server.ke''y)", BLOCK], ['echo `cat ~/server.key`', BLOCK], ["sh -c 'cat ~/server.k\\ey'", BLOCK], ["Z='server.k?y'; cat ~/$~Z", BLOCK],
+    // Its value could be any name: a yes first.
     ['cat ~/server$EXT', ASK], ['cat "$F"', ASK], ['cat ~/$(ls ~ | head -1)', ASK], ['cat `cat ~/notes.txt`', ASK], ['cat $F:h/notes.txt', ASK],
-    ['find ~/Talks -type f | xargs cat', ASK], ['ls ~/Talks | xargs -I{} cat ~/{}y', ASK], ['HOME=/tmp/x; cat $HOME', ASK],
-    ['cat ~/{notes,todo}.txt', ASK], ['echo "$F"', ASK], ['cat ~/notes$Z.txt', ASK],
-    ["cat ~/server.ke'$Z'y", ASK], // that name is server.ke$Zy as written, but a .key-like word may hold only plain characters
-    // Nothing the shell changes, only known folders, or a wildcard of plain characters (each match is checked): as before.
+    ['cat $F:r', ASK], ['cat ${~F}', ASK], ['cat ~/notes.txt(e:REPLY=$F:)', ASK], ['HOME=/tmp/x; cat $HOME', ASK], ['echo "$F"', ASK], ['cat ~/$~Z', ASK],
+    ['find ~/Talks -type f | xargs cat', ASK], ['ls ~/Talks | xargs -I{} cat ~/{}y', ASK], ['xargs -I% cat %y <<< ~/server.ke', ASK], ['xargs cat < ~/notes.txt', ASK],
+    ["find ~/Talks -name 'server.k?y' -exec cat {} +", ASK], ['cat ~/server.ke$((1))y', ASK], ['cat $HOME/*', ASK],
+    // It can't end in .key (a number, or signs the shell keeps as written), or nothing there can: as on main.
+    ['cat ~/{notes,todo}.txt', SAFE], ['cat ~/notes$Z.txt', SAFE], ["cat ~/server.ke'$Z'y", SAFE], [String.raw`echo $'\x41'`, SAFE],
+    ['cat ~/server.ke$#y', SAFE], ['cat ~/server.ke$?y', SAFE], ['cat ~/server.key,', SAFE], ['cat ~/server.key:', SAFE], ['cat "$HOME"/*.txt', SAFE],
     ['cat $HOME/notes.txt', SAFE], ['ls "$HOME"', SAFE], ['ls $TMPDIR', SAFE], ['echo $PATH', SAFE], ["grep '$F' ~/notes.txt", SAFE],
     ['cat ~/notes.txt | wc -l', SAFE], ['find ~/Talks -name "*.txt" -exec wc -l {} \\;', ASK], ['cat ~/Talks/*.txt', SAFE],
-  ]);
-  // Fourth review. A word may hold only characters the shell leaves alone; anything else in or near a .key-like name
-  // asks, without working out what the shell would make of it. All of these are safe on main.
-  check('fourth review', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [
-    ['cat ~/server.ke$@y', ASK], ['cat ~/server.ke$-y', ASK], ['cat ~/server.ke$*y', ASK], ['cat ~/server.ke$#y', ASK], ['cat ~/server.ke$?y', ASK],
-    ['cat ~/$~Z', ASK], ["Z='server.k?y'; cat ~/$~Z", ASK], ['cat ~/server.k(e)y', ASK], ['cat ~/server.k(e|x)y', ASK],
-    ["cat ~/notes.txt(e:'REPLY=~/server.ke${Z}y':)", ASK], ['xargs -I% cat %y <<< ~/server.ke', ASK], ['xargs cat < ~/notes.txt', ASK],
-    ['cat <<< ~/server.ke$@y', ASK], ['cat =(cat ~/server.ke$@y)', ASK], ["find ~/Talks -name 'server.k?y' -exec cat {} +", ASK],
-    ["bash -c 'cat ~/server.ke$@y'", ASK], ["sh -c 'cat ~/server.k(e)y'", ASK], ["zsh -c 'cat ~/server.k(e)y'", ASK], ["eval 'cat ~/server.ke$@y'", ASK],
-    ['cat ~/server.k\\ey', ASK], ['cat ~/server.ke^y', ASK], ['cat ~/server.k#ey', ASK], ['cat ~/server.k~ey', ASK],
-    ['cat ~/server.key,', ASK], ['cat ~/server.key:', ASK],
-    // Wildcards of plain characters match only files that are there, and each match is checked, as on main.
-    ['cat ~/server.k?y', BLOCK], ['cat ~/*.?ey', BLOCK], ['cat ~/server.k[e]y', BLOCK],
-    // With a variable in it, a wildcard isn't expanded here, so it asks.
-    ['cat $HOME/*', ASK], ['cat "$HOME"/*.txt', ASK],
+    // A wildcard is matched against the files there: blocked when one is a .key (or a link to one).
+    ['cat ~/server.k?y', BLOCK], ['cat ~/*.?ey', BLOCK], ['cat ~/server.k[e]y', BLOCK], ['ls ~/[r-t]*', BLOCK], ['cat ~/server.ke^y', BLOCK],
+    ['cat ~/server.k#ey', BLOCK], ['cat ~/server.k~ey', BLOCK], ['cat ~/server.k(e)y', BLOCK], ['cat ~/server.k(e|x)y', BLOCK],
+    // $@ $* $- $1 hold anything (empty in a command line).
+    ['cat ~/server.ke$@y', BLOCK], ['cat ~/server.ke$-y', BLOCK], ['cat ~/server.ke$*y', BLOCK], ['cat <<< ~/server.ke$@y', BLOCK],
+    ['cat =(cat ~/server.ke$@y)', BLOCK], ["bash -c 'cat ~/server.ke$@y'", BLOCK], ["sh -c 'cat ~/server.k(e)y'", BLOCK], ["zsh -c 'cat ~/server.k(e)y'", BLOCK],
+    ["eval 'cat ~/server.ke$@y'", BLOCK],
   ]);
   // Code text in grep, rg, jq and sed patterns, quoted whole with nothing in it the shell changes, is left to main's
   // rules: each of these gives exactly what main gives (checked by running this table against main's safety.mjs).
@@ -801,15 +801,30 @@ console.log('safety loophole tests: passed');
     // Main blocks a word that ends in .key, also in a pattern, and asks about other sed scripts: the same here.
     ['grep "obj.key" ~/notes.txt', BLOCK], ["jq '.key' ~/notes.txt", BLOCK], ["sed 's/e.key)/x/' ~/notes.txt", ASK],
   ]);
+  // Fifth review: nothing in these can end in .key, so they get main's verdict (run in a folder with no .key in it;
+  // where [a-c]* matches a .key, it is blocked: see 'built names').
+  fs.mkdirSync(nodePath.join(home, 'plain')); fs.writeFileSync(nodePath.join(home, 'plain/Makefile'), 'all:\n'); fs.writeFileSync(nodePath.join(home, 'plain/a.txt'), 'x');
+  check('same as main, plain folder', (x) => classifyCommand(x, home, { exists: fs.existsSync, cwd: nodePath.join(home, 'plain') }), [
+    ['echo $?', SAFE], ['echo "done!"', SAFE], ['ls [a-c]*', SAFE], ['ls Makefile*', SAFE], ['git log --author=mike', SAFE],
+    ["mdfind \"kMDItemKind == 'Keynote Presentation'\"", SAFE],
+  ]);
   // Every printable ASCII sign that isn't allowed in a name (all but letters, digits and - _ . /; a space splits a
-  // word), put at each place in a key's name and in a presentation's name: never safe.
-  const before = n;
+  // word), put at each place in a key's name and in a presentation's name. While the name still ends in .key: blocked.
+  // After that, signs the shell reads (quotes, \ $ ` * # ^ ~ ( and the ; & | that end a command) are never safe. The
+  // others it keeps as written (! % + , : = @ ] }, and [ { ? with nothing to match) or reads as a redirect or the end
+  // of the line (< > )): the name it reads is another one, and the line is no less strict than with an x there.
+  const before = n, rank = { [SAFE]: 0, [ASK]: 1, [BLOCK]: 2 };
   check('sweep: as written', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [['cat ~/server.key', BLOCK], ['ls -la ~/Talk.key', SAFE]]);
   for (const c of '!"#$%&\'()*+,:;<=>?@[\\]^`{|}~') {
     for (const [pre, nm] of [['cat ~/', 'server.key'], ['ls -la ~/', 'Talk.key']]) {
       const at = nm.indexOf('.');
-      const table = [0, at, at + 1, at + 2, at + 3, at + 4].map((i) => [pre + nm.slice(0, i) + c + nm.slice(i), null]);
-      for (const [x] of table) { n++; const v = classifyCommand(x, home, { exists: fs.existsSync }); if (v.level === SAFE) bad.push(`sweep: ${JSON.stringify(x)} is safe`); }
+      for (const i of [0, at, at + 1, at + 2, at + 3, at + 4]) {
+        const x = pre + nm.slice(0, i) + c + nm.slice(i), v = classifyCommand(x, home, { exists: fs.existsSync }).level;
+        const kept = '!%+,:=@]}[{?<>)'.includes(c) || c === '$' && i === nm.length;
+        const xv = classifyCommand(pre + nm.slice(0, i) + 'x' + nm.slice(i), home, { exists: fs.existsSync }).level;
+        n++;
+        if (i <= at ? v !== BLOCK : kept ? rank[v] < rank[xv] : v === SAFE) bad.push(`sweep: ${JSON.stringify(x)} is ${v}`);
+      }
     }
   }
   swept = n - before - 2;
@@ -818,7 +833,7 @@ console.log('safety loophole tests: passed');
   n++; if (classifyCommand('cat ~/server.\u212Aey', home).level === SAFE) bad.push('the Kelvin sign name is safe');
   // mdls -plist FILE writes FILE: a yes first; a .key that isn't a presentation is blocked as everywhere.
   check('mdls -plist', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [
-    ['mdls -plist ~/out.plist ~/notes.txt', ASK], ['mdls -plist - ~/notes.txt', ASK], ['mdls -p ~/out.plist ~/notes.txt', ASK], ['mdls -plist ~/.zshrc ~/notes.txt', ASK],
+    ['mdls -plist ~/out.plist ~/notes.txt', ASK], ['mdls -plist - ~/notes.txt', SAFE], ['mdls -plist - ~/Talk.key', SAFE], ['mdls -plist - ~/server.key', BLOCK], ['mdls -p ~/out.plist ~/notes.txt', ASK], ['mdls -plist ~/.zshrc ~/notes.txt', ASK],
     ['mdls -plist ~/Talks/out.plist ~/Talk.key', ASK], ['mdls -plist ~/new.key ~/Talk.key', BLOCK], ['mdls -name kMDItemTitle ~/Talk.key', SAFE], ['mdls ~/notes.txt', SAFE],
   ]);
   // A package folder counts only if its Index.zip is a Keynote zip (one that lists .iwa files) or its Index/Document.iwa

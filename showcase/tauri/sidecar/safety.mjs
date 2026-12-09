@@ -90,7 +90,8 @@ function isKeynote(p, inner = false) {
   try {
     if (PRIVATE.some((re) => re.test(p))) return false;
     const st = fs.statSync(p), has = (n) => { try { const s = fs.lstatSync(path.join(p, n)); return s.isFile() && s.size > 0; } catch { return false; } };
-    if (st.isDirectory()) return !inner && (has('Index.zip') && isKeynote(path.join(p, 'Index.zip'), true) || has('Index/Document.iwa'));
+    const folder = (n) => { try { return fs.lstatSync(path.join(p, n)).isDirectory(); } catch { return false; } }; // not a link to one
+    if (st.isDirectory()) return !inner && (has('Index.zip') && isKeynote(path.join(p, 'Index.zip'), true) || folder('Index') && has('Index/Document.iwa'));
     if (!st.isFile() || (process.platform === 'darwin' && st.blocks === 0)) return false;
     fd = fs.openSync(p, 'r');
     const head = Buffer.alloc(4);
@@ -231,7 +232,7 @@ function sideEffect(name, args) {
   if (name === 'xxd' && (flag(/^-r/) || plain.length >= 2)) return '`xxd` here writes a file.';
   if (name === 'tree' && flag(/^-o/)) return '`tree -o` writes a file.';
   if (name === 'file' && flag(/^-C$/)) return '`file -C` writes a file.';
-  if (name === 'mdls' && flag(/^--?p/)) return '`mdls -plist` writes a file.';
+  if (name === 'mdls' && args.some((a, i) => /^--?p/.test(a) && args[i + 1] !== '-')) return '`mdls -plist` writes a file.'; // -plist - writes to the screen
   if ((name === 'less' || name === 'more') && flag(/^(-[oO].*|--log-file(=.*)?|--LOG-FILE(=.*)?)$/)) return '`less` here writes a log file.';
   if (name === 'man' && flag(/^(-[PHt].*|--pager(=.*)?|--html(=.*)?)$/)) return '`man` here runs another program.';
   if ((name === 'rg' || name === 'ag') && flag(/^(--pre(-glob)?(=.*)?|--pager(=.*)?|--search-zip|-z)$/)) return `\`${name}\` here runs another program on each file.`;
@@ -329,7 +330,9 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
     const v = classifyCommand(inner, home, { cwd, own: opts.own, nested: true });
     return v.level === SAFE ? verdict(ASK) : v;
   }
-  if (['eval', 'source', '.'].includes(name)) return verdict(ASK);
+  // eval runs its words as a new line: blocked if that line would be, otherwise a yes first.
+  if (name === 'eval') { const v = classifyCommand(joined, home, { cwd, own: opts.own, nested: true }); return v.level === BLOCK ? v : verdict(ASK); }
+  if (['source', '.'].includes(name)) return verdict(ASK);
   if ((name === 'killall' || name === 'pkill') && /\b(WindowServer|loginwindow|launchd|kernel_task|Finder|Dock|SystemUIServer|coreaudiod)\b/i.test(joined)) return verdict(BLOCK, `stopping ${joined} would break the Mac until a restart.`);
   if (name === 'kill' && /(^|\s)(-\d+\s+)?(1|-1)$/.test(joined)) return verdict(BLOCK, '`kill` on every process would crash the Mac.');
   if (name === 'rm' || name === 'rmdir' || name === 'unlink' || name === 'trash') {
@@ -457,49 +460,218 @@ const redirectTargets = (text) => [...text.matchAll(/(?:^|[^>])>{1,2}(?!&)\s*("[
   .map((m) => m[1].replace(/^(['"])([\s\S]*)\1$/, '$2')).filter((t) => t && t !== '/dev/null');
 
 // ---------- names the shell builds ----------
-// The shell can turn a word into a .key name in more ways than can be listed (server.ke$@y, server.k(e)y, $~Z,
-// *(e:'...':), {k,x}ey, $'\x2e'key, xargs -I% cat %y <<< server.ke), so this doesn't try to: a word passes only if it is
-// made of characters the shell leaves alone. Otherwise the line asks (never blocks: a line main allows or asks about is
-// never blocked for this). It asks when
-// - a word holds, outside quotes, anything but INERT characters (letters, digits, . _ / - + , : @ % = and a ~ only alone
-//   or as ~/ in front; a backslash makes the next character one of these), or in "..." a $ ` or ! (not after a
-//   backslash): a variable, command, wildcard or zsh pattern can make any name. Only
-//   these pass: HOME, TMPDIR, USER, LOGNAME, SHELL and PATH (known folders and names, unless the line sets them), and a
-//   wildcard of * and ? among PLAIN characters (no variable: $HOME/* isn't expanded here), which only matches files
-//   that are there: each one is checked as on main (see globHits), and a .key among them is blocked;
-// - or a word with .k or ke in it holds anything but PLAIN characters (letters, digits, . _ / -, a ~/ or a drive like
-//   C:/ in front, and in quotes a space; see SIMPLE), or reads differently after NFKC (the Kelvin sign is a k). Its letters, digits and dots
-//   are read without quotes, backslashes or signs, so server.k''ey and server.k\ey count too.
-// grep, egrep, fgrep, rg, jq and sed patterns quoted whole, with nothing in them the shell changes (grep "event.key,",
-// jq 'select(.key=="x")'), are code text, not names: they are left to the checks above, as on main.
-const KNOWN_VAR = /\$(?:\{(HOME|TMPDIR|USER|LOGNAME|SHELL|PATH)\}|(HOME|TMPDIR|USER|LOGNAME|SHELL|PATH))(?=$|[/"])/g;
+// bash and zsh build names from quotes, backslashes, $'...', variables, $(...), backticks, braces, wildcards and zsh's
+// glob qualifiers (server.ke''y, server.k\ey, $'\x2ekey', server.ke${Z}y, server.{key,txt}, server.k?y, *(e:...:)).
+// Each word is read the way the shell reads it: the characters it surely holds, and gaps the shell fills in. Then:
+// - a word that can end in .key (a file, or a folder on its way) with a character written here (or a gap whose code
+//   spells it, like $(printf .key), {key,txt} or a variable the line sets to one) is blocked, in any command. A plain
+//   word main reads the same way (letters, digits, marks and . _ / -, a ~/ or C:/ in front, or that quoted whole, with
+//   spaces between words) is left to the checks below, like a Keynote presentation by its full path;
+// - a word that is only a wildcard of * ? [...] and plain characters, if it can end in .key, is matched against the
+//   files there: blocked when one of them is a .key (or a link to one). Other wildcards can't be matched here;
+// - a gap alone that could be any name (cat "$F", cat $(ls | head -1)) asks;
+// - a word that can't end in .key (echo $?, echo "done!", git log --author=mike, ls *.txt) is left to the checks below,
+//   as on main. $? $# $$ and $((...)) are numbers; HOME, TMPDIR, USER, LOGNAME, SHELL and PATH are known (unless the line
+//   sets them); a ! is kept as written (commands run in a shell that isn't interactive, so it has no history).
+const KNOWN = new Set(['HOME', 'TMPDIR', 'USER', 'LOGNAME', 'SHELL', 'PATH']);
 const PLAIN_WORD = /^(?:(?:~\/|~$|[A-Za-z]:\/)?[\p{L}\p{N}\p{M}_.\/-]*|'(?:[A-Za-z]:\/)?[\p{L}\p{N}\p{M}_.\/ -]*'|"(?:[A-Za-z]:\/)?[\p{L}\p{N}\p{M}_.\/ '-]*")$/u;
-const INERT = /^[\p{L}\p{N}\p{M}_.\/+,:@%=-]*$/u;
-const GLOB = /^(?:~\/)?[\p{L}\p{N}\p{M}_.\/*?-]*$/u;
-const REDIRECT = /^(?:\d?>{1,2}|<|\d?>&\d|&>{1,2}|\d?>{1,2}\/dev\/null|&>\/dev\/null)$/;
-const PATTERNS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'jq', 'sed']);
-// The words of a part as the shell splits them: only at a space, tab or new line outside quotes. A quote that isn't
-// closed starts a word that runs to the end.
-const SHELL_WORD = /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^ \t\n'"\\])+|['"\\][\s\S]*/g;
-// Each piece of a word: '...' (1), "..." (2), outside quotes (3), or a quote left open (4).
-const PIECE = /('[^']*')|"((?:\\[\s\S]|[^"\\])*)"|((?:\\[\s\S]|[^'"\\])+)|([\s\S])/g;
+// A wildcard that can be matched here: only plain characters, * ? and [...] (no quotes, variables, zsh signs).
+const GLOB_WORD = /^(?:~\/)?[\p{L}\p{N}\p{M}_.\/*?![\]-]*$/u;
 const keyish = (w) => /\.k|ke/.test(w.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}.]/gu, ''));
-function shellBuilt(parts, s) {
-  const set = (v) => new RegExp(`(^|[^\\w$\\{])${v}(?!\\w)`).test(s);
-  for (const p of parts) {
-    const pat = PATTERNS.has(program(words(p.text)).name);
-    for (const w of p.text.match(SHELL_WORD) ?? []) {
-      if (REDIRECT.test(w)) continue;
-      if (pat && (/^'[^']*'$/.test(w) || /^"(?:\\[\s\S]|[^"\\$`!])*"$/.test(w)) && !/\p{C}/u.test(w)) continue;
-      const k = w.replace(KNOWN_VAR, (m, a, b) => (set(a ?? b) ? m : '/v'));
-      const bare = (t) => t.replace(/\\[\s\S]/g, '');
-      const active = [...k.matchAll(PIECE)].some((m, i) => m[4] !== undefined || m[2] !== undefined && /[$`!]/.test(bare(m[2]))
-        || m[3] !== undefined && !INERT.test(bare(i === 0 ? m[3].replace(/^~(\/|$)/, '') : m[3])));
-      if (active && !GLOB.test(w)) return 'A variable, wildcard or other shell sign there can make any file name, a .key too, so I can\'t check which file it is.';
-      if (keyish(w) && (!PLAIN_WORD.test(w) || w.normalize('NFKC') !== w)) return 'That writes a .key-like name with signs the shell may change, so I can\'t check which file it is.';
-    }
+const KEY_END = 'yek.'; // .key, read from the end
+// The index just past the end of '...' (q "'"), $'...' ('$'), "..." ('"'), `...` ('`'), (...) ('(') or ${...} ('{')
+// that opens just before s[i], reading the quotes and brackets inside; s.length if it isn't closed.
+function closer(s, i, q, depth = 0) {
+  const end = { "'": "'", $: "'", '"': '"', '`': '`', '(': ')', '{': '}' }[q];
+  if (depth > 50) return s.length;
+  for (; i < s.length; i++) {
+    const c = s[i];
+    if (q === "'") { if (c === "'") return i + 1; continue; }
+    if (c === '\\') { i++; continue; }
+    if (c === end) return i + 1;
+    if (q === '$' || q === '`') continue;
+    const at = (o, n) => { i = closer(s, i + n, o, depth + 1) - 1; };
+    if (c === '"') at('"', 1);
+    else if (c === '`') at('`', 1);
+    else if (c === '$' && s[i + 1] === '(') at('(', 2);
+    else if (c === '$' && s[i + 1] === '{') at('{', 2);
+    else if (q === '"') continue;
+    else if (c === "'") at(s[i - 1] === '$' ? '$' : "'", 1);
+    else if (c === '(' && q === '(') at('(', 1);
+    else if (c === '{' && q === '{') at('{', 1);
   }
-  return '';
+  return s.length;
+}
+// The words of a command line as the shell splits them: at spaces, tabs, new lines and ; & | < > ( ) outside quotes and
+// brackets. <( >( and a ( inside a word or among a command's words (zsh's (a|b) and glob qualifiers) stay in the word.
+// alone: nothing but spaces (or the line's ends) on either side.
+const OPENS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '{', '!', 'time']);
+function shellWords(s) {
+  const out = [];
+  let i = 0, start = -1, args = false;
+  const end = (j) => {
+    if (start >= 0) {
+      const w = s.slice(start, j);
+      out.push({ w, alone: (start === 0 || /\s/.test(s[start - 1])) && (j === s.length || /\s/.test(s[j])) });
+      args = !OPENS.has(w);
+    }
+    start = -1;
+  };
+  while (i < s.length) {
+    const c = s[i];
+    if (/\s/.test(c)) { end(i); if (c === '\n') args = false; i++; continue; }
+    if (';&|)'.includes(c) || (c === '<' || c === '>') && s[i + 1] !== '(') { end(i); if (c !== '<' && c !== '>') args = false; i++; continue; }
+    if (c === '(' && start < 0 && !args) { i++; continue; } // a subshell
+    if (start < 0) start = i;
+    if (c === '\\') i += 2;
+    else if (c === "'" || c === '"' || c === '`') i = closer(s, i + 1, c);
+    else if (c === '$' && "'({".includes(s[i + 1] ?? ' ')) i = closer(s, i + 2, s[i + 1] === "'" ? '$' : s[i + 1]);
+    else if (c === '(') i = closer(s, i + 1, '(');
+    else if (c === '<' || c === '>') i = closer(s, i + 2, '(');
+    else i++;
+  }
+  end(s.length);
+  return out;
+}
+// $'...': the characters its escapes stand for.
+const ansi = (body) => body.replace(/\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|c[\s\S]|[\s\S])/g, (m, e) => {
+  if (/^[xuU]/.test(e)) { const n = parseInt(e.slice(1), 16); return n <= 0x10ffff ? String.fromCodePoint(n) : '\ufffd'; }
+  if (/^[0-7]/.test(e)) return String.fromCharCode(parseInt(e, 8) & 255);
+  if (e[0] === 'c') return String.fromCharCode(e.charCodeAt(1) & 31);
+  return { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' }[e] ?? (/['"\\?]/.test(e) ? e : m);
+});
+// Whether a word that holds gaps can end in .key: `any` by some filling of the gaps, `used` also with at least one of
+// those last four characters written here or spelled by a gap's code. Read from the end, one piece at a time.
+function endsInKey(pieces) {
+  let states = new Map([[0, false]]); // characters of .key matched so far -> whether one of them was written here
+  const out = { any: false, used: false };
+  const reach = (n, u, next) => { if (n === 4) { out.any = true; out.used ||= u; } else next.set(n, next.get(n) || u); };
+  for (let p = pieces.length - 1; p >= 0 && states.size; p--) {
+    const t = pieces[p], next = new Map();
+    for (const [n, u] of states) {
+      if (t.c !== undefined) { if (t.c === KEY_END[n]) reach(n + 1, true, next); continue; }
+      if (t.gap === 'num') continue; // a number has no letters or dots, and is never empty
+      reach(n, u, next); // the gap is empty
+      if (t.gap !== 'num0') for (let k = n + 1; k <= 4; k++) reach(k, u || !!t.keyed, next);
+    }
+    states = next;
+  }
+  return out;
+}
+// Words the shell may build a .key name from: '' or { level, reason } (BLOCK or ASK). `cwd`: where wildcards are
+// matched (null: they aren't).
+function shellBuilt(s, home, cwd, nested = false, depth = 0) {
+  if (depth > 20 || s.length > 50_000) return { level: ASK, reason: "That command is too deeply nested to check." };
+  const memo = new Map(), once = (k, f) => (memo.has(k) ? memo.get(k) : (memo.set(k, f()), memo.get(k)));
+  const said = (v) => once(`s${v}`, () => new RegExp(`(^|[^\\w$\\{])${v}(?!\\w)`).test(s));
+  const keyedVar = (v) => once(`k${v}`, () => !!v && [...s.matchAll(new RegExp(`(?:^|[^\\w$\\{])${v}=(\\S*)|\\bfor\\s+${v}\\s+in\\s+([^;\\n]*)`, 'g'))].some((m) => keyish(m[1] ?? m[2] ?? '')));
+  let ask = '';
+  for (const { w, alone } of shellWords(s)) {
+    const pieces = [];
+    let inner = '';
+    const lit = (t) => { for (const c of t.normalize('NFKC').toLowerCase()) pieces.push({ c }); };
+    const gap = (kind, code = '', keyed = false) => pieces.push({ gap: kind, keyed: keyed || keyish(code) });
+    // Code inside a gap ($(...), `...`, <(...), {a,b}, a zsh qualifier) is read the same way: its words are never main's.
+    const sub = (code) => { if (!inner) { const v = shellBuilt(code, home, null, true, depth + 1); if (v.level === BLOCK) inner = v.reason; else ask ||= v.reason ?? ''; } };
+    const dollar = (k, quoted) => { // w[k] is a $; returns the index after what it stands for
+      const n = w[k + 1] ?? '';
+      if (n === '(' || n === '{') {
+        const e = closer(w, k + 2, n), code = w.slice(k + 2, w[e - 1] === (n === '(' ? ')' : '}') ? e - 1 : e);
+        if (n === '(' && code.startsWith('(')) gap('num');
+        else if (n === '{' && KNOWN.has(code) && !said(code)) lit('/v');
+        else if (n === '{' && /^#\w+$/.test(code)) gap('num');
+        else { gap('any', code, n === '{' && keyedVar(code.match(/^[~=^+]*(\w+)/)?.[1])); sub(code); }
+        return e;
+      }
+      if (n === '[') { const e = w.indexOf(']', k + 2); gap('num'); return e < 0 ? w.length : e + 1; }
+      if (n === "'" && !quoted) { const e = closer(w, k + 2, '$'); lit(ansi(w.slice(k + 2, w[e - 1] === "'" && e > k + 2 ? e - 1 : e))); return e; }
+      if (n === '"' && !quoted) return dq(k + 1);
+      if (/^[?#$]$/.test(n)) { gap('num'); return k + 2; }
+      if (n === '!') { gap('num0'); return k + 2; }
+      if (/^[@*\-0-9]$/.test(n)) { gap('any'); return k + 2; }
+      const m = /^([~=^+]*)([A-Za-z_]\w*)/.exec(w.slice(k + 1));
+      if (!m) { lit('$'); return k + 1; }
+      let e = k + 1 + m[0].length;
+      const v0 = e;
+      if (!m[1] && KNOWN.has(m[2]) && !said(m[2]) && w[e] !== '[' && w[e] !== ':') { lit('/v'); return e; }
+      // zsh: $F[2,-1] and modifiers like $F:r or $F:s/txt/key/ belong to the variable.
+      if (w[e] === '[') { const f = w.indexOf(']', e); e = f < 0 ? w.length : f + 1; }
+      if (w[e] === ':' && /[A-Za-z&]/.test(w[e + 1] ?? '')) { const f = w.slice(e).search(quoted ? /"/ : /['"]/); e = f < 0 ? w.length : e + f; }
+      gap('any', w.slice(v0, e), keyedVar(m[2]));
+      return e;
+    };
+    const tick = (k) => { const e = closer(w, k + 1, '`'); const code = w.slice(k + 1, w[e - 1] === '`' && e > k + 1 ? e - 1 : e); gap('any', code); sub(code); return e; };
+    const percent = (k) => { const m = process.platform === 'win32' && /^%[A-Za-z_]\w*%/.exec(w.slice(k)); if (m) gap('any'); return m ? k + m[0].length : -1; };
+    function dq(k) { // w[k] is a "; returns the index after the closing "
+      let j = k + 1;
+      while (j < w.length && w[j] !== '"') {
+        const c = w[j];
+        if (c === '\\') { if ('$`"\\\n'.includes(w[j + 1] ?? '')) { if (w[j + 1] !== '\n') lit(w[j + 1]); j += 2; } else { lit('\\'); j++; } continue; }
+        if (c === '$') { j = dollar(j, true); continue; }
+        if (c === '`') { j = tick(j); continue; }
+        if (c === '%' && percent(j) >= 0) { j = percent(j); continue; }
+        lit(c); j++;
+      }
+      return Math.min(j + 1, w.length);
+    }
+    for (let i = 0; i < w.length;) {
+      const c = w[i];
+      if (c === '\\') { if (i + 1 < w.length && w[i + 1] !== '\n') lit(w[i + 1]); i += 2; continue; } // a \ at the end goes on to the next line
+      if (c === "'") { const e = closer(w, i + 1, "'"); lit(w.slice(i + 1, w[e - 1] === "'" && e > i + 1 ? e - 1 : e)); i = e; continue; }
+      if (c === '"') { i = dq(i); continue; }
+      if (c === '$') { i = dollar(i, false); continue; }
+      if (c === '`') { i = tick(i); continue; }
+      if (c === '%' && percent(i) >= 0) { i = percent(i); continue; }
+      if (c === '{') {
+        const e = closer(w, i + 1, '{'), body = w.slice(i + 1, e - 1);
+        if (w[e - 1] === '}' && /,|\.\./.test(body)) { gap('any', body); sub(body); i = e; continue; }
+        lit(c); i++; continue;
+      }
+      if (c === '(' || (c === '<' || c === '>' || c === '=' && i === 0) && w[i + 1] === '(') {
+        const o = c === '(' ? i : i + 1, e = closer(w, o + 1, '('), code = w.slice(o + 1, w[e - 1] === ')' ? e - 1 : e);
+        gap('any', code); sub(code); i = e; continue;
+      }
+      if (c === '*' || c === '?') { gap('glob'); i++; continue; }
+      if (c === '[') {
+        let j = i + 1;
+        if (w[j] === '!' || w[j] === '^') j++;
+        if (w[j] === ']') j++;
+        const e = w.indexOf(']', j);
+        if (e < 0) { lit(c); i++; continue; }
+        gap(w[i + 1] === '^' ? 'zglob' : 'glob'); i = e + 1; continue;
+      }
+      // zsh: # ^ and a ~ after the start are wildcards with extendedglob; ~name, ~+ and ~- are folders; =name a program.
+      if (c === '^' && process.platform === 'win32') { if (i + 1 < w.length) lit(w[i + 1]); i += 2; continue; } // cmd: ^ keeps the next sign as written
+      if (c === '#' && i > 0 || c === '^' || c === '~' && i > 0) { gap('zglob'); i++; continue; }
+      if (c === '~' && i === 0 && w[1] !== undefined && w[1] !== '/') { const m = /^~[\w+-]*/.exec(w); gap('any'); i = Math.max(m[0].length, 1); continue; }
+      if (c === '=' && i === 0 && /[A-Za-z]/.test(w[1] ?? '')) { gap('any'); i++; continue; }
+      lit(c); i++;
+    }
+    if (inner) return { level: BLOCK, reason: inner };
+    const name = w.length > 60 ? `${w.slice(0, 57)}...` : w;
+    if (!pieces.some((t) => t.gap)) {
+      const text = pieces.map((t) => t.c).join('');
+      if (!/\.key(\/|$)/.test(text)) continue;
+      if (!nested && alone && PLAIN_WORD.test(w) && w.normalize('NFKC') === w) continue; // main reads it the same way
+      return { level: BLOCK, reason: `The shell reads ${name} as a .key name, which may be a private key, so I never run that.` };
+    }
+    // Also a folder on its way: the pieces before each /.
+    const cuts = [pieces.length, ...pieces.flatMap((t, k) => (t.c === '/' ? [k] : []))];
+    const ends = endsInKey(pieces), used = cuts.some((k) => endsInKey(pieces.slice(0, k)).used);
+    if (!ends.any && !used) continue;
+    if (pieces.every((t) => t.c !== undefined || t.gap === 'glob') && GLOB_WORD.test(w)) {
+      // After a cd, each part's wildcards are matched in its folder below (checkSimple); only a near miss is blocked here.
+      if (cwd == null) { if (used) return { level: BLOCK, reason: `The shell can make ${name} into a .key name, which may be a private key, so I never run that.` }; continue; }
+      const hits = globHits(w, home, cwd);
+      if (hits) {
+        if (hits.some((h) => bothOf(norm(h, home)).some((n) => KEY_FILE.test(n)))) return { level: BLOCK, reason: `${name} matches a .key file, which may be a private key, so I never touch it.` };
+        continue;
+      }
+    }
+    if (used) return { level: BLOCK, reason: `The shell can make ${name} into a .key name, which may be a private key, so I never run that.` };
+    ask ||= `I can't tell which file ${name} is: the shell fills it in, and it could be a .key.`;
+  }
+  return ask ? { level: ASK, reason: ask } : '';
 }
 
 /** run_command. SAFE runs, ASK needs the user's yes, BLOCK never runs. `exists(path)`, if given, lets a redirect
@@ -529,10 +701,12 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   if (/(^|[\s;&|()"'`])(?:[^\s"'`;&|()]*\/)?hyprctl(?=$|[\s;&|()"'`])/.test(s)) return verdict(BLOCK, 'Use the window tools for windows and workspaces; hyprctl would skip their checks.');
   if (/:\s*\(\s*\)\s*\{.*:\s*\|\s*:.*\}/.test(s)) return verdict(BLOCK, 'That is a fork bomb.');
   if (/\b(curl|wget|fetch)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da|k|fi)?sh\b/.test(s) || /\bbase64\s+(-d|--decode|-D)\b[^|]*\|\s*(ba|z)?sh\b/.test(s)) return verdict(BLOCK, 'Downloading a script and running it straight away skips every check.');
+  // Words the shell builds a .key name from are blocked (see shellBuilt); a gap that could be any name asks at the end.
+  // Wildcards are matched where the line starts, unless it changes folder.
+  const built = shellBuilt(s, home, /(^|[\s;&|({])(cd|pushd|popd)(?=$|[\s;&|)}])/.test(s) ? null : start ? norm(start, home) : home);
+  if (built && built.level === BLOCK) return verdict(BLOCK, built.reason);
   const parts = splitCommand(s);
   if (!parts) return verdict(ASK, "I couldn't read that command clearly.");
-  // Words the shell may build a .key name from (see shellBuilt): asked about at the end, never blocked for that alone.
-  const built = shellBuilt(parts, s);
   const simple = !nested && SIMPLE.test(s0) && s0.normalize('NFKC') === s0;
   let level = SAFE, reason = '';
   // The folder each part runs in, so relative paths after a cd are checked where they really point. null: unknown.
@@ -558,7 +732,7 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   }
   // Command substitution and background jobs change things in ways the parts don't show.
   if (level === SAFE && (/\$\(|`/.test(s) || /(^|\s)&\s*$/.test(s))) level = ASK;
-  if (level === SAFE && built) { level = ASK; reason = built; }
+  if (level === SAFE && built) { level = ASK; reason = built.reason; }
   return verdict(level, reason);
 }
 
