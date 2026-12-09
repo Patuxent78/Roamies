@@ -283,16 +283,12 @@ const READ_ONLY_SUB = {
 // leaves out). Others can take a name as a pattern (find -name, grep --include, du -I, rsync, tar, zip) that matches a
 // key in some other folder.
 const FILE_ARGS = new Set(['ls', 'mv', 'cp', 'ditto', 'open', 'stat', 'file', 'mdls']);
-// The one line a .key passes in (see checkSimple): one of FILE_ARGS, then words split by plain spaces, each quoted whole
-// ('...' or "..." holding nothing the shell changes: no $ ` \ ! or quote (an apostrophe inside "..." is fine), no control
-// character or other kind of space)
-// or not at all (letters, digits and - _ . / + , : @, a ~ only alone or as ~/ in front), or 2>&1 or 2>/dev/null at the
-// end of a word list. So no ; & | ( ) { } < > # * ? [ = $ or new line: nothing runs before it or around it, no folder
-// change, no variable, alias, function or wildcard, and every word is the word the shell passes on.
-const SIMPLE = /^(?:ls|mv|cp|ditto|open|stat|file|mdls)(?: +(?:~\/[\p{L}\p{N}\p{M}_.\/+,:@-]*|~|[\p{L}\p{N}\p{M}_.\/+,:@-]+|'(?:[^\p{C}\p{Z}'"$`\\!]| )+'|"(?:[^\p{C}\p{Z}"$`\\!]| )+"))*(?: +2>(?:&1|\/dev\/null))*$/u;
-// Whether the shell sees the same words as words(): no backslash (`a\ b.key` is one word to the shell, two here), each
-// one apart (not glued to a quoted part), quoted whole or not at all.
-const apart = (s) => !s.includes('\\') && [...s.matchAll(WORD)].every((m) => (m.index === 0 || /\s/.test(s[m.index - 1])) && (/^(["'])[\s\S]*\1$/.test(m[0]) || !/["']/.test(m[0])));
+// The one line a .key passes in (see checkSimple): one of FILE_ARGS, then words split by plain spaces, each made only of
+// PLAIN characters (letters, digits, . _ / -; a ~ only alone or as ~/ in front), plainly or quoted whole ('...' or
+// "...", where a space may be too, and in "..." an apostrophe), then 2>&1 or 2>/dev/null at the end. So no ; & | ( ) { }
+// < > # * ? [ = $ \ + , : @ % or new line: nothing runs before it or around it, no folder change, no variable, alias,
+// function or wildcard, and every word is the word the shell passes on.
+const SIMPLE = /^(?:ls|mv|cp|ditto|open|stat|file|mdls)(?: +(?:~\/[\p{L}\p{N}\p{M}_.\/-]*|~|[\p{L}\p{N}\p{M}_.\/-]+|'[\p{L}\p{N}\p{M}_.\/ -]+'|"[\p{L}\p{N}\p{M}_.\/ '-]+"))*(?: +2>(?:&1|\/dev\/null))*$/u;
 // A word the shell passes on as written, so the path checked is the file it opens: no $ ` \ %, no .. (after a link
 // that is somewhere else), no space at either end; quoted, no ~ in front (only an unquoted ~/ means home); unquoted,
 // no braces, parentheses or other ~, and no wildcards unless `glob`.
@@ -431,13 +427,8 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
     if (flags.length && flags.every((f) => f === '-n') && rest.length >= 1 && /^((\d+|\$)(,(\d+|\$))?|\/[^/;{}]*\/)p$/.test(rest[0])) return verdict(SAFE);
     return verdict(ASK);
   }
-  // mdls -plist FILE writes FILE: a yes first (see sideEffect), and never a file writing is blocked for.
-  if (name === 'mdls') {
-    const i = args.findIndex((a) => /^--?p/.test(a)), w = i >= 0 && args[i + 1] ? checkWrite(args[i + 1], home, { own: opts.own }) : null;
-    if (w?.level === BLOCK && !/^I only write files inside/.test(w.reason)) return verdict(BLOCK, w.reason);
-  }
-  // xargs takes names from what is piped in, which can't be checked first (find ~/certs | xargs cat).
-  if (pipeIn && ws.slice(0, ws.length - args.length - 1).some((w) => path.basename(w) === 'xargs')) return verdict(ASK, '`xargs` runs that on names it reads, which I can\'t check first.');
+  // xargs takes names from what it reads (a pipe, a file, a here-string), which can't be checked first.
+  if (ws.slice(0, ws.length - args.length - 1).some((w) => path.basename(w) === 'xargs')) return verdict(ASK, '`xargs` runs that on names it reads, which I can\'t check first.');
   if (READ_ONLY.has(name)) {
     const sub = READ_ONLY_SUB[name];
     if (sub && !sub.test(joined.trim())) return verdict(ASK);
@@ -464,79 +455,50 @@ function globHits(t, home, cwd) {
 const redirectTargets = (text) => [...text.matchAll(/(?:^|[^>])>{1,2}(?!&)\s*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g)]
   .map((m) => m[1].replace(/^(['"])([\s\S]*)\1$/, '$2')).filter((t) => t && t !== '/dev/null');
 
-// Whether a variable, $(...), `...` or {a,b} can make a word end in .key (or, for braces, name a secret) in bash or
-// zsh: server.ke${Z}y, server.$EXT, server.{key,txt}, server.k{a..z}y, zsh's $F:r. BLOCK when the text around it can
-// finish that name, ASK when the value could be any name, SAFE when none can. echo and printf only print. HOME, TMPDIR,
-// PWD, OLDPWD, USER, LOGNAME, PATH and SHELL are known (folders and names) unless the line sets them.
-const KNOWN_VAR = /^\$(?:\{(HOME|TMPDIR|PWD|OLDPWD|USER|LOGNAME|PATH|SHELL)\}|(HOME|TMPDIR|PWD|OLDPWD|USER|LOGNAME|PATH|SHELL)(?!\w))/;
-const endsKey = (t) => /\.key$/i.test(t) || '.key'.endsWith(t.toLowerCase());
-// Every name {a,b}, {1..9}, {a..z} (and zsh's {a-z}, read as each letter) can make; at most 2000.
-function braceAlts(w) {
-  const out = [], todo = [w];
-  while (todo.length) {
-    const x = todo.pop(), m = /\{([^{}]*)\}/.exec(x);
-    if (!m) { out.push(x); if (out.length > 2000) return ['.key']; continue; }
-    const body = m[1], n = /^-?\d+\.\.-?\d+(\.\.-?\d+)?$/.test(body), l = /^([a-zA-Z])\.\.([a-zA-Z])(\.\.-?\d+)?$/.exec(body);
-    const [lo, hi] = l ? [l[1], l[2]].map((c) => c.charCodeAt(0)).sort((a, b) => a - b) : [0, -1];
-    const alts = body.includes(',') ? body.split(',') : n ? ['0'] : l ? Array.from({ length: hi - lo + 1 }, (_, i) => String.fromCharCode(lo + i)) : ['\u0000' + body + '\u0001', ...body];
-    for (const a of alts) todo.push(x.slice(0, m.index) + a + x.slice(m.index + m[0].length));
-    if (todo.length > 2000) return ['.key'];
-  }
-  return out;
-}
-// The line with its single quotes read the way bash and zsh read them: '...' as written and $'...' decoded (\x2e is a
-// dot, marked with \u0002), the characters that expand in them shown as _; "..." and backslashes kept as typed.
-const ESC = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
-function literal(s) {
-  let out = '', q = false;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (ch === '\\') { out += ch + (s[++i] ?? ''); continue; }
-    if (ch === '"') q = !q;
-    if (q || !(ch === "'" || ch === '$' && s[i + 1] === "'")) { out += ch; continue; }
-    const ansi = ch === '$';
-    let j = i + (ansi ? 2 : 1), text = '';
-    for (; j < s.length && s[j] !== "'"; j++) {
-      const m = ansi && s[j] === '\\' && /^\\(?:x([0-9a-f]{1,2})|u([0-9a-f]{1,4})|U([0-9a-f]{1,8})|([0-7]{1,3})|c(.)|(.))/is.exec(s.slice(j));
-      if (!m) { text += s[j]; continue; }
-      const h = m[1] ?? m[2] ?? m[3], cp = h ? parseInt(h, 16) : m[4] ? parseInt(m[4], 8) & 255 : m[5] ? m[5].charCodeAt(0) & 31 : -1;
-      text += cp >= 0 ? String.fromCodePoint(Math.min(cp, 0x10ffff)) : ESC[m[6]] ?? m[6];
-      j += m[0].length - 1;
-    }
-    out += (ansi ? '\u0002' : '') + text.replace(/[$`{}()\s'"\\]/g, '_');
-    i = j;
-  }
-  return out;
-}
-function builtKey(s) {
-  // A $(...), `...`, <(...) or >(...) is one unknown value, shown as ${_}.
-  let t = literal(s);
-  for (let i = 0, was = ''; i < 20 && was !== t; i++) { was = t; t = t.replace(/\$\(\([^()]*\)\)|[$<>]\([^()]*\)|`[^`]*`/g, '${_}'); }
-  let out = SAFE;
-  for (const p of splitCommand(t) ?? []) {
-    const name = program(words(p.text)).name;
-    for (const w of p.text.match(WORD) ?? []) {
-      const c = w.replace(/["\u0002]/g, '').replace(/\/+$/, '');
-      // $'...' can spell any name: what it spells is checked here (cat ~/server$'\x2ekey').
-      if (w.includes('\u0002') && (KEY_FILE.test(c) || SECRET.some((re) => re.test(c)))) return BLOCK;
-      const exps = [...c.matchAll(/\$[\w{(@*#?!$-]|`/g)].filter((m) => {
-        const k = c[m.index] === '$' && KNOWN_VAR.exec(c.slice(m.index)), v = k && (k[1] ?? k[2]);
-        return !v || new RegExp(`(^|[^\\w$\\{])${v}(?!\\w)`).test(s);
-      });
-      if (!exps.length) {
-        if (/\{(?!\})/.test(c) && braceAlts(c.replace(/\$\{\w+\}/g, '$X')).some((x) => KEY_FILE.test(x.replace(/\/+$/, '')) || SECRET.some((re) => re.test(x)))) return BLOCK;
-        continue;
-      }
-      // The plain text after the last one; a name right after $ belongs to it, and after : ~ = and the like (zsh's
-      // $F:r, $F:s/x/y/) what follows may too.
-      const run = /[\p{L}\p{N}_.\/+,@ -]*$/u.exec(c)[0], pre = c.slice(0, c.length - run.length);
-      const shut = (o, e) => c.split(o).length <= c.split(e).length;
-      const tail = pre.endsWith('$') ? run.replace(/^([A-Za-z_]\w*|\d)/, '') : (pre.endsWith('}') && shut('{', '}') || pre.endsWith(']') && shut('[', ']') || pre.endsWith(')') && shut('(', ')')) ? run : '';
-      if (tail ? endsKey(tail) : /\.(ke?)?(?=[$`{(])/i.test(c)) return BLOCK;
-      if (!tail && name !== 'echo' && name !== 'printf') out = ASK;
+// ---------- names the shell builds ----------
+// The shell can turn a word into a .key name in more ways than can be listed (server.ke$@y, server.k(e)y, $~Z,
+// *(e:'...':), {k,x}ey, $'\x2e'key, xargs -I% cat %y <<< server.ke), so this doesn't try to: a word passes only if it is
+// made of characters the shell leaves alone. Otherwise the line asks (never blocks: a line main allows or asks about is
+// never blocked for this). It asks when
+// - a word holds, outside quotes, anything but INERT characters (letters, digits, . _ / - + , : @ % = and a ~ only alone
+//   or as ~/ in front; a backslash makes the next character one of these), or in "..." a $ ` or ! (not after a
+//   backslash): a variable, command, wildcard or zsh pattern can make any name. Only
+//   these pass: HOME, TMPDIR, USER, LOGNAME, SHELL and PATH (known folders and names, unless the line sets them), and a
+//   wildcard of * and ? among PLAIN characters (no variable: $HOME/* isn't expanded here), which only matches files
+//   that are there: each one is checked as on main (see globHits), and a .key among them is blocked;
+// - or a word with .k or ke in it holds anything but PLAIN characters (letters, digits, . _ / -, a ~/ in front, and in
+//   quotes a space; see SIMPLE), or reads differently after NFKC (the Kelvin sign is a k). Its letters, digits and dots
+//   are read without quotes, backslashes or signs, so server.k''ey and server.k\ey count too.
+// grep, egrep, fgrep, rg, jq and sed patterns quoted whole, with nothing in them the shell changes (grep "event.key,",
+// jq 'select(.key=="x")'), are code text, not names: they are left to the checks above, as on main.
+const KNOWN_VAR = /\$(?:\{(HOME|TMPDIR|USER|LOGNAME|SHELL|PATH)\}|(HOME|TMPDIR|USER|LOGNAME|SHELL|PATH))(?=$|[/"])/g;
+const PLAIN_WORD = /^(?:(?:~\/|~$)?[\p{L}\p{N}\p{M}_.\/-]*|'[\p{L}\p{N}\p{M}_.\/ -]*'|"[\p{L}\p{N}\p{M}_.\/ '-]*")$/u;
+const INERT = /^[\p{L}\p{N}\p{M}_.\/+,:@%=-]*$/u;
+const GLOB = /^(?:~\/)?[\p{L}\p{N}\p{M}_.\/*?-]*$/u;
+const REDIRECT = /^(?:\d?>{1,2}|<|\d?>&\d|&>{1,2}|\d?>{1,2}\/dev\/null|&>\/dev\/null)$/;
+const PATTERNS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'jq', 'sed']);
+// The words of a part as the shell splits them: only at a space, tab or new line outside quotes. A quote that isn't
+// closed starts a word that runs to the end.
+const SHELL_WORD = /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^ \t\n'"\\])+|['"\\][\s\S]*/g;
+// Each piece of a word: '...' (1), "..." (2), outside quotes (3), or a quote left open (4).
+const PIECE = /('[^']*')|"((?:\\[\s\S]|[^"\\])*)"|((?:\\[\s\S]|[^'"\\])+)|([\s\S])/g;
+const keyish = (w) => /\.k|ke/.test(w.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}.]/gu, ''));
+function shellBuilt(parts, s) {
+  const set = (v) => new RegExp(`(^|[^\\w$\\{])${v}(?!\\w)`).test(s);
+  for (const p of parts) {
+    const pat = PATTERNS.has(program(words(p.text)).name);
+    for (const w of p.text.match(SHELL_WORD) ?? []) {
+      if (REDIRECT.test(w)) continue;
+      if (pat && (/^'[^']*'$/.test(w) || /^"(?:\\[\s\S]|[^"\\$`!])*"$/.test(w)) && !/\p{C}/u.test(w)) continue;
+      const k = w.replace(KNOWN_VAR, (m, a, b) => (set(a ?? b) ? m : '/v'));
+      const bare = (t) => t.replace(/\\[\s\S]/g, '');
+      const active = [...k.matchAll(PIECE)].some((m, i) => m[4] !== undefined || m[2] !== undefined && /[$`!]/.test(bare(m[2]))
+        || m[3] !== undefined && !INERT.test(bare(i === 0 ? m[3].replace(/^~(\/|$)/, '') : m[3])));
+      if (active && !GLOB.test(w)) return 'A variable, wildcard or other shell sign there can make any file name, a .key too, so I can\'t check which file it is.';
+      if (keyish(w) && (!PLAIN_WORD.test(w) || w.normalize('NFKC') !== w)) return 'That writes a .key-like name with signs the shell may change, so I can\'t check which file it is.';
     }
   }
-  return out;
+  return '';
 }
 
 /** run_command. SAFE runs, ASK needs the user's yes, BLOCK never runs. `exists(path)`, if given, lets a redirect
@@ -568,15 +530,9 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   if (/\b(curl|wget|fetch)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da|k|fi)?sh\b/.test(s) || /\bbase64\s+(-d|--decode|-D)\b[^|]*\|\s*(ba|z)?sh\b/.test(s)) return verdict(BLOCK, 'Downloading a script and running it straight away skips every check.');
   const parts = splitCommand(s);
   if (!parts) return verdict(ASK, "I couldn't read that command clearly.");
-  // A .key the shell would see once quotes and backslashes are gone, written so the words here aren't the shell's
-  // (glued or empty quotes, a backslash, $'...': server.ke''y, serv"er.key"/Index): which file it is can't be checked.
-  if (/\.key(?![\p{L}\p{N}_])/iu.test(s.replace(/\$(?=['"])|["'\\]/g, '')) && !apart(s)) return verdict(BLOCK, "I can't tell which file that .key is, so I never touch it.");
-  // A .key right before ) } ] , : ( = ` or a $ that expands sits inside something the shell expands or runs first
-  // ($(...), <(...), {a,b}, zsh's (e:...) glob qualifier): which file it names can't be checked.
-  if (/\.key(?:[)}\],:(=`]|\$[\w{(])/i.test(literal(s))) return verdict(BLOCK, "I can't tell which file that .key is, so I never touch it.");
-  const built = builtKey(s);
-  if (built === BLOCK) return verdict(BLOCK, "A variable, command or braces there can make a .key name, so I can't tell which file it is.");
-  const simple = !nested && SIMPLE.test(s0);
+  // Words the shell may build a .key name from (see shellBuilt): asked about at the end, never blocked for that alone.
+  const built = shellBuilt(parts, s);
+  const simple = !nested && SIMPLE.test(s0) && s0.normalize('NFKC') === s0;
   let level = SAFE, reason = '';
   // The folder each part runs in, so relative paths after a cd are checked where they really point. null: unknown.
   let cwd = start ? norm(start, home) : home;
@@ -601,7 +557,7 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   }
   // Command substitution and background jobs change things in ways the parts don't show.
   if (level === SAFE && (/\$\(|`/.test(s) || /(^|\s)&\s*$/.test(s))) level = ASK;
-  if (level === SAFE && built === ASK) { level = ASK; reason = "I can't tell which file a variable or command there names."; }
+  if (level === SAFE && built) { level = ASK; reason = built; }
   return verdict(level, reason);
 }
 
