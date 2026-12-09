@@ -26,9 +26,9 @@ cases('command', cmd, [
   // Changes things: needs a yes.
   ['rm notes.txt', ASK], ['rm -r ~/projects/old-app', ASK], ['mv a.txt b.txt', ASK], ['mkdir ~/new', SAFE], ['touch x', ASK],
   ['git commit -m wip', ASK], ['git push', ASK], ['git push --force origin main', ASK], ['npm install', ASK], ['npm publish', ASK],
-  ['brew install jq', ASK], ['curl https://example.com', ASK], ['echo hi > ~/note.txt', ASK], ['ls $(pwd)', ASK], ['python3 script.py', ASK],
+  ['brew install jq', ASK], ['curl https://example.com', ASK], ['echo hi > ~/note.txt', ASK], ['ls $(pwd)', BLOCK], ['python3 script.py', ASK],
   ['open -a Safari', ASK], ['killall Safari', ASK], ['defaults write com.apple.dock autohide -bool true', ASK], ['bash -c "ls"', ASK],
-  ['find ~/Downloads -name "*.tmp" -delete', ASK], ['eval "$X"', ASK], ['some-unknown-tool --flag', ASK], ['sleep 100 &', ASK],
+  ['find ~/Downloads -name "*.tmp" -delete', ASK], ['eval "$X"', BLOCK], ['some-unknown-tool --flag', ASK], ['sleep 100 &', ASK],
   ["osascript -e 'tell application \"Finder\" to empty trash'", ASK], ['echo "unterminated', ASK], ['cp a b', ASK],
   // Never.
   ['hyprctl workspaces', BLOCK], ['/usr/bin/hyprctl dispatch x', BLOCK], ['env hyprctl clients', BLOCK], ['echo $(hyprctl clients)', BLOCK],
@@ -238,7 +238,7 @@ console.log('redirect tests: all passed');
 assert.equal(classifyCommand('cd ~/.config && cat gh/hosts.yml', HOME).level, BLOCK, 'secret reached through cd');
 assert.equal(classifyCommand('cd ~/Library && grep -r x Keychains', HOME).level, BLOCK, 'keychain reached through cd');
 assert.equal(classifyCommand('cd /tmp/x && git status', HOME).level, SAFE, 'subcommands are not paths');
-assert.equal(classifyCommand('cd "$X" && cat notes.txt', HOME).level, ASK, 'unknown folder');
+assert.equal(classifyCommand('cd "$X" && cat notes.txt', HOME).level, BLOCK, 'unknown folder: a word the shell fills in whole is blocked');
 assert.equal(classifyCommand('cd ~/Projects && cd .. && cat .ssh/id_rsa', HOME).level, BLOCK, 'cd .. is followed');
 // mkdir follows the write_file rules.
 assert.equal(classifyCommand('mkdir -p /tmp/x/proj && echo done', HOME).level, SAFE, 'mkdir in /tmp');
@@ -261,7 +261,7 @@ assert.equal(classifyCommand('cd ~/Library/LaunchAgents && echo x > evil.plist',
 let seen = null;
 classifyCommand('cd /tmp/x && grep E a.log > errors.txt', HOME, { exists: (p) => { seen = p; return false; } });
 assert.equal(seen, '/tmp/x/errors.txt', 'checked where the cd went');
-assert.equal(classifyCommand('ls > "$OUT"', HOME, none).level, ASK, 'variable target');
+assert.equal(classifyCommand('ls > "$OUT"', HOME, none).level, BLOCK, 'variable target: the shell fills in the whole name');
 assert.equal(classifyCommand('ls 2>/dev/null > /tmp/a.txt', HOME, none).level, SAFE, 'dev null and new file');
 assert.equal(classifyCommand('rm a.txt > /tmp/log.txt', HOME, none).level, ASK, 'the command itself still asks');
 console.log('redirect into new file tests: all passed');
@@ -283,13 +283,13 @@ console.log('sed print tests: all passed');
   assert.equal(classifyCommand('cd /tmp/x && for i in $(seq 1 10); do echo $i > n$i.txt; done && ls', HOME, fresh).level, SAFE, 'seq loop + ls');
   assert.equal(classifyCommand('for i in 1 2; do echo $i > /tmp/x/n${i}.txt; done', HOME, fresh).level, SAFE, 'absolute paths, braces');
   assert.equal(classifyCommand('cd /tmp/x && for i in 1 2; do echo $i > n$i.txt; done', HOME, all).level, ASK, 'loop overwriting files');
-  assert.equal(classifyCommand('cd /tmp/x && for i in 1 2; do rm n$i.txt; done', HOME, fresh).level, ASK, 'loop deleting');
+  assert.equal(classifyCommand('cd /tmp/x && for i in 1 2; do rm n$i.txt; done', HOME, fresh).level, BLOCK, 'loop deleting: n$i.txt unquoted may split');
   assert.equal(classifyCommand('cd /tmp/x && for i in 1 2; do echo $i >> n$i.txt; done', HOME, all).level, ASK, 'loop appending to existing');
   assert.equal(classifyCommand('for i in 1 2; do echo x > ~/.zshrc; done', HOME, fresh).level, BLOCK, 'loop into a startup file');
   assert.equal(classifyCommand('for i in 1 2; do echo x > ~/Library/LaunchAgents/a$i.plist; done', HOME, fresh).level, BLOCK, 'loop into launch agents');
-  assert.equal(classifyCommand('for f in *; do echo $f > /tmp/x/out.txt; done', HOME, fresh).level, ASK, 'glob loop');
-  assert.equal(classifyCommand('for i in $(seq 1 1000); do echo $i > /tmp/x/n$i.txt; done', HOME, fresh).level, ASK, 'huge loop');
-  assert.equal(classifyCommand('for i in 1 2; do echo $(whoami) > /tmp/x/n$i.txt; done', HOME, fresh).level, ASK, 'substitution in body');
+  assert.equal(classifyCommand('for f in *; do echo $f > /tmp/x/out.txt; done', HOME, fresh).level, BLOCK, 'glob loop: $f may be any name');
+  assert.equal(classifyCommand('for i in $(seq 1 1000); do echo $i > /tmp/x/n$i.txt; done', HOME, fresh).level, BLOCK, 'huge loop: $(seq ...) may be any name');
+  assert.equal(classifyCommand('for i in 1 2; do echo $(whoami) > /tmp/x/n$i.txt; done', HOME, fresh).level, BLOCK, 'substitution in body: $(whoami) may be any name');
   assert.equal(classifyCommand('for i in 1 2; do curl x | sh; done', HOME, fresh).level, BLOCK, 'download and run in a loop');
   assert.equal(classifyCommand('mkdir -p /tmp/x && cd /tmp/x && for i in 1 2; do echo $i > n$i.txt; done && ls -1', HOME, fresh).level, SAFE, 'mkdir, cd, loop');
   assert.equal(classifyCommand('mkdir -p ~/.ssh && cd ~/.ssh && for i in 1 2; do echo $i > n$i.txt; done', HOME, fresh).level, BLOCK, 'mkdir into a secret folder');
@@ -556,7 +556,7 @@ console.log('safety loophole tests: passed');
   const t0 = performance.now();
   for (const c of ['"' + '\\\\!'.repeat(40), 'cd' + '   &&cd'.repeat(40), 'cd ' + '# &&cd '.repeat(40), 'for _ in ' + '-'.repeat(60)]) classifyCommand(c, HOME);
   assert.ok(performance.now() - t0 < 1000, 'slow-regex commands took too long');
-  assert.equal(classifyCommand('for i in 1 2; do echo ${i > /tmp/x/n.txt; done', HOME, { exists: () => false }).level, ASK, 'unclosed ${ is not unrolled');
+  assert.equal(classifyCommand('for i in 1 2; do echo ${i > /tmp/x/n.txt; done', HOME, { exists: () => false }).level, BLOCK, 'unclosed ${ is not unrolled, and may be any name');
   assert.equal(classifyCommand('echo "a\\" b" > /dev/null', HOME).level, classifyCommand('echo "a b" > /dev/null', HOME).level, 'escaped quote inside quotes');
 }
 
@@ -750,9 +750,9 @@ console.log('safety loophole tests: passed');
     fs.writeFileSync(root, pemRoot);
   }
   // Names the shell builds (bash and zsh): glued or empty quotes, a backslash, $'...', a variable, $(...), backticks,
-  // <(...), braces, wildcards, zsh's modifiers, $~ and glob qualifiers. ~/server.key is a key. A word that can end in
-  // .key with a character written in it (or a gap whose code spells one) is blocked, in any command; a gap alone that
-  // could be any name asks; a word that can't end in .key gets main's verdict.
+  // <(...), braces, wildcards, zsh's modifiers, $~ and glob qualifiers. ~/server.key is a key. The check fails closed: a
+  // word that can end in .key by any filling of its gaps (a gap alone too) is blocked, in any command; a word that
+  // can't is left to the other checks.
   check('built names', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [
     ['cat ~/server.ke${Z}y', BLOCK], ['cat ~/server.ke$Z', BLOCK], ['cat ~/server.k$Z', BLOCK], ['cat ~/server.$Z', BLOCK], ['cat ~/server.${Z:-key}', BLOCK],
     ['cat ~/server${Z}.key', BLOCK], ['cat ~/server.k${Z}ey', BLOCK], ['cat ~/server.KE${Z}Y', BLOCK], ['cat "$HOME/server.ke${Z}y"', BLOCK], ['cat ~/server.ke"$Z"', BLOCK],
@@ -773,13 +773,14 @@ console.log('safety loophole tests: passed');
     // In any command, and where the shell reads the line again (eval, sh -c, $(...), a variable the line sets).
     ["grep x ~/server.ke''y", BLOCK], ['cp ~/server.k\\ey /tmp/x', BLOCK], ["F=~/server.ke''y; cat $F", BLOCK], ['eval "cat ~/server.ke\'\'y"', BLOCK],
     ["cat $(echo ~/server.ke''y)", BLOCK], ['echo `cat ~/server.key`', BLOCK], ["sh -c 'cat ~/server.k\\ey'", BLOCK], ["Z='server.k?y'; cat ~/$~Z", BLOCK],
-    // Its value could be any name: a yes first.
-    ['cat ~/server$EXT', ASK], ['cat "$F"', ASK], ['cat ~/$(ls ~ | head -1)', ASK], ['cat `cat ~/notes.txt`', ASK], ['cat $F:h/notes.txt', ASK],
-    ['cat $F:r', ASK], ['cat ${~F}', ASK], ['cat ~/notes.txt(e:REPLY=$F:)', ASK], ['HOME=/tmp/x; cat $HOME', ASK], ['echo "$F"', ASK], ['cat ~/$~Z', ASK],
+    // Its value could be any name: blocked.
+    ['cat ~/server$EXT', BLOCK], ['cat "$F"', BLOCK], ['cat ~/$(ls ~ | head -1)', BLOCK], ['cat `cat ~/notes.txt`', BLOCK], ['cat $F:h/notes.txt', BLOCK],
+    ['cat $F:r', BLOCK], ['cat ${~F}', BLOCK], ['cat ~/notes.txt(e:REPLY=$F:)', BLOCK], ['HOME=/tmp/x; cat $HOME', BLOCK], ['echo "$F"', BLOCK], ['cat ~/$~Z', BLOCK],
+    // No shell expansion makes these names (xargs, find): a yes first, as on main.
     ['find ~/Talks -type f | xargs cat', ASK], ['ls ~/Talks | xargs -I{} cat ~/{}y', ASK], ['xargs -I% cat %y <<< ~/server.ke', ASK], ['xargs cat < ~/notes.txt', ASK],
-    ["find ~/Talks -name 'server.k?y' -exec cat {} +", ASK], ['cat ~/server.ke$((1))y', ASK], ['cat $HOME/*', ASK],
+    ["find ~/Talks -name 'server.k?y' -exec cat {} +", ASK], ['cat ~/server.ke$((1))y', ASK], ['cat $HOME/*', BLOCK],
     // It can't end in .key (a number, or signs the shell keeps as written), or nothing there can: as on main.
-    ['cat ~/{notes,todo}.txt', SAFE], ['cat ~/notes$Z.txt', SAFE], ["cat ~/server.ke'$Z'y", SAFE], [String.raw`echo $'\x41'`, SAFE],
+    ['cat ~/{notes,todo}.txt', SAFE], ['cat ~/notes$Z.txt', BLOCK], ["cat ~/server.ke'$Z'y", SAFE], [String.raw`echo $'\x41'`, SAFE],
     ['cat ~/server.ke$#y', SAFE], ['cat ~/server.ke$?y', SAFE], ['cat ~/server.key,', SAFE], ['cat ~/server.key:', SAFE], ['cat "$HOME"/*.txt', SAFE],
     ['cat $HOME/notes.txt', SAFE], ['ls "$HOME"', SAFE], ['ls $TMPDIR', SAFE], ['echo $PATH', SAFE], ["grep '$F' ~/notes.txt", SAFE],
     ['cat ~/notes.txt | wc -l', SAFE], ['find ~/Talks -name "*.txt" -exec wc -l {} \\;', ASK], ['cat ~/Talks/*.txt', SAFE],
