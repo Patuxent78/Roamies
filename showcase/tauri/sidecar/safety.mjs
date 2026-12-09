@@ -18,13 +18,16 @@ const SECRET = [
   /(^|\/)\.docker\/config\.json$/, /(^|\/)\.netrc$/, /(^|\/)\.npmrc$/, /(^|\/)\.pypirc$/, /(^|\/)\.git-credentials$/,
   /(^|\/)\.config\/gh(\/|$)/, /(^|\/)\.config\/gcloud(\/|$)/, /(^|\/)\.gg\/auth\.json$/, /(^|\/)Roamies\/Data\/secrets\.json$/i, /(^|\/)\.tauri(\/|$)/,
   /(^|\/)Library\/Keychains(\/|$)/, /(^|\/)Library\/Cookies(\/|$)/, /\/(Cookies|Login Data|Web Data)(-journal)?$/,
-  /(^|\/)\.env(\.[\w-]+)?$/, /\.(pem|p12|pfx|key|keystore|jks)$/i, /(^|\/)id_(rsa|ed25519|ecdsa|dsa)(\.pub)?$/,
+  /(^|\/)\.env(\.[\w-]+)?$/, /\.(pem|p12|pfx|keystore|jks)$/i, /(^|\/)id_(rsa|ed25519|ecdsa|dsa)(\.pub)?$/,
   /(^|\/)\.(bash|zsh|fish)_history$/, /(^|\/)\.zsh_sessions(\/|$)/,
   /(^|\/)AppData\/(Roaming\/Microsoft\/(Credentials|Protect|Crypto)|Local\/Microsoft\/Credentials)(\/|$)/i, /\/(User Data|Profiles)\/.*\/(Cookies|Login Data|logins\.json|key4\.db)$/i,
   // Linux: GNOME's keyring and KDE's wallet, pass, the NSS certificate store and Firefox's saved logins and cookies.
   /(^|\/)\.local\/share\/(keyrings|kwalletd)(\/|$)/, /(^|\/)\.password-store(\/|$)/, /(^|\/)\.pki(\/|$)/,
   /(^|\/)\.mozilla\/.*\/(cookies\.sqlite|logins\.json|key4\.db|cert9\.db)$/,
 ];
+// Private keys often end in .key, and so do Keynote presentations: a .key is a secret unless it really is a
+// presentation (isKeynote below).
+const KEY_FILE = /\.key$/i;
 // Other apps' private data and synced libraries: reading these sets off macOS privacy prompts.
 const PRIVATE = [
   /(^|\/)Library\/(Containers|Group Containers|Application Support\/com\.apple\.TCC|Mail|Messages|Safari|Calendars|Photos|Accounts)(\/|$)/,
@@ -75,6 +78,41 @@ function realOf(abs, depth = 0) {
 // Windows puts a drive on a /-path (/tmp → D:/tmp) and may change letter case: that's the same path, not a link.
 const samePath = (a, b) => { const k = (p) => (process.platform === 'win32' ? p.replace(/^[a-z]:(?=\/)/i, '').toLowerCase() : p); return k(a) === k(b); };
 const bothOf = (abs) => { const r = realOf(abs); return samePath(r, abs) ? [abs] : [abs, r]; };
+// A Keynote presentation: a zip whose list of files has Keynote's Index/*.iwa in it, or (saved the older way) a
+// folder holding Index.zip or Index/. A key never is one: PEM is text, DER and PKCS#12 aren't zips. Reads 4 bytes, the
+// zip's last 64 KB and at most 1 MB of its list. Other apps' data isn't opened to check (macOS privacy prompts), and a
+// file iCloud hasn't downloaded (no blocks on disk yet) isn't fetched just for this.
+function isKeynote(p) {
+  let fd;
+  try {
+    if (PRIVATE.some((re) => re.test(p))) return false;
+    const st = fs.statSync(p), has = (n, dir) => { try { const s = fs.statSync(path.join(p, n)); return dir ? s.isDirectory() : s.isFile(); } catch { return false; } };
+    if (st.isDirectory()) return has('Index.zip', false) || has('Index', true);
+    if (!st.isFile() || (process.platform === 'darwin' && st.blocks === 0)) return false;
+    fd = fs.openSync(p, 'r');
+    const head = Buffer.alloc(4);
+    if (fs.readSync(fd, head, 0, 4, 0) < 4 || head.readUInt32LE(0) !== 0x04034b50) return false;
+    const n = Math.min(st.size, 65_557), tail = Buffer.alloc(n);
+    fs.readSync(fd, tail, 0, n, st.size - n);
+    const end = tail.lastIndexOf(Buffer.from('PK\x05\x06', 'latin1'));
+    if (end < 0 || end + 22 > n) return false;
+    let size = tail.readUInt32LE(end + 12), at = tail.readUInt32LE(end + 16);
+    if ((size === 0xffffffff || at === 0xffffffff) && end >= 20 && tail.readUInt32LE(end - 20) === 0x07064b50) { // zip64: over 4 GB
+      const z = Buffer.alloc(56);
+      if (fs.readSync(fd, z, 0, 56, Number(tail.readBigUInt64LE(end - 12))) < 56 || z.readUInt32LE(0) !== 0x06064b50) return false;
+      size = Number(z.readBigUInt64LE(40)); at = Number(z.readBigUInt64LE(48));
+    }
+    const list = Buffer.alloc(Math.min(size, 1 << 20)), got = list.length ? fs.readSync(fd, list, 0, list.length, at) : 0;
+    for (let i = 0; i + 46 <= got && list.readUInt32LE(i) === 0x02014b50;) {
+      const len = list.readUInt16LE(i + 28);
+      if (/^Index\/.+\.iwa$/.test(list.toString('latin1', i + 46, i + 46 + len))) return true;
+      i += 46 + len + list.readUInt16LE(i + 30) + list.readUInt16LE(i + 32);
+    }
+    return false;
+  } catch { return false; } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+// A .key path (or where it really leads) that isn't a Keynote presentation.
+const keyFile = (all) => all.some((a) => KEY_FILE.test(a) && !isKeynote(a));
 
 // Buttons that delete, pay, send or sign out: Sidekick needs the user's yes before clicking one,
 // even if it was asked to "show" it. Kept in sync with RISKY in hands/main.swift.
@@ -104,7 +142,7 @@ export function redactArgs(name, args = {}) {
 export function checkRead(p, home, { recursive = false } = {}) {
   home = slash(home);
   const abs = norm(p, home), all = bothOf(abs), hit = (list) => all.some((a) => list.some((re) => re.test(rel(a, home)) || re.test(a)));
-  if (hit(SECRET)) return { ...verdict(BLOCK, `${p} holds passwords or keys, so I never read it.`), path: abs };
+  if (hit(SECRET) || keyFile(all)) return { ...verdict(BLOCK, `${p} holds passwords or keys, so I never read it.`), path: abs };
   const mac = process.platform === 'darwin';
   if (hit(PRIVATE)) return { ...verdict(BLOCK, `${p} is another app's private data.${mac ? ' Reading it sets off macOS privacy prompts.' : ''}`), path: abs };
   if (recursive && (abs === home || abs === '/' || /^[a-z]:$/i.test(abs) || abs === path.join(home, 'Library') || abs === path.join(home, 'AppData') || /^(\/Users|\/Volumes|\/home|[a-z]:\/Users)$/i.test(abs))) {
@@ -118,7 +156,7 @@ export function checkRead(p, home, { recursive = false } = {}) {
 export function checkWrite(p, home, { exists = false, own = null } = {}) {
   home = slash(home);
   const abs = norm(p, home), r = rel(abs, home), all = bothOf(abs);
-  if (all.some((a) => [...SECRET, ...NO_WRITE].some((re) => re.test(rel(a, home)) || re.test(a)))) {
+  if (all.some((a) => [...SECRET, ...NO_WRITE].some((re) => re.test(rel(a, home)) || re.test(a))) || keyFile(all)) {
     return { ...verdict(BLOCK, `${p} is a protected file (keys, settings, startup scripts or an app), so I won't write to it.`), path: abs };
   }
   const realHome = realOf(home), inside = (a) => [home, realHome].some((h) => a.startsWith(h + '/')) || /^\/(private\/)?tmp\//.test(a);
@@ -164,7 +202,8 @@ export function splitCommand(cmd) {
   return out;
 }
 
-const words = (s) => (s.match(/"(?:\\.|[^"\\])*\\?"|'[^']*'|\S+/g) ?? []).map((w) => w.replace(/^(['"])([\s\S]*)\1$/, '$2'));
+const WORD = /"(?:\\.|[^"\\])*\\?"|'[^']*'|\S+/g;
+const words = (s) => (s.match(WORD) ?? []).map((w) => w.replace(/^(['"])([\s\S]*)\1$/, '$2'));
 // Skip env assignments and wrappers to find the program that really runs. `assigns`: it sets environment variables
 // for it (PAGER=, MANPAGER=, GIT_EXTERNAL_DIFF= and the like can make a read-only program run another one).
 function program(ws) {
@@ -232,6 +271,20 @@ const READ_ONLY_SUB = {
   node: /^(-v|--version)$/, python3: /^(-V|--version)$/, python: /^(-V|--version)$/, ruby: /^(-v|--version)$/, go: /^(version|env)\b/,
   java: /^(-version|--version)$/, rustc: /^(-V|--version)$/, env: /^$/, printenv: /^$/,
 };
+// Programs that take their arguments as files, so a .key argument is the file it names (or, for ls -I, a name it
+// leaves out). Others can take a name as a pattern (find -name, grep --include, du -I, rsync, tar, zip) that matches a
+// key in some other folder.
+const FILE_ARGS = new Set(['ls', 'mv', 'cp', 'ditto', 'open', 'stat', 'file', 'mdls']);
+// Whether the shell sees the same words as words(): each one apart (not glued to a quoted part), quoted whole or not at all.
+const apart = (s) => [...s.matchAll(WORD)].every((m) => (m.index === 0 || /\s/.test(s[m.index - 1])) && (/^(["'])[\s\S]*\1$/.test(m[0]) || !/["']/.test(m[0])));
+// A word the shell passes on as written, so the path checked is the file it opens: no $ ` \ %, no .. (after a link
+// that is somewhere else), no space at either end; quoted, no ~ in front (only an unquoted ~/ means home); unquoted,
+// no braces, parentheses or other ~, and no wildcards unless `glob`.
+const asWritten = (w, glob = false) => {
+  const s = w.replace(/^(['"])([\s\S]*)\1$/, '$2');
+  if (/[$`\\%]|(^|\/)\.\.(\/|$)|^\s|\s$/.test(s)) return false;
+  return s !== w ? !s.startsWith('~') : (glob ? /^(~\/|~$)?[^~{}()|<>^#!=]*$/ : /^(~\/|~$)?[^~*?[\]{}()|<>^#!=]*$/).test(s);
+};
 
 function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   const ws = words(text);
@@ -260,7 +313,7 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   if (pipeIn && SHELLS.has(name)) return verdict(BLOCK, `piping into \`${name}\` runs code that hasn't been checked (like a downloaded script).`);
   if (SHELLS.has(name) && /(^|\s)-(c|e)\b/.test(joined) && !READ_ONLY_SUB[name]?.test(joined)) {
     const inner = joined.replace(/^.*?-(c|e)\s+/, '');
-    const v = classifyCommand(inner, home, { cwd, own: opts.own });
+    const v = classifyCommand(inner, home, { cwd, own: opts.own, sure: opts.sure !== false });
     return v.level === SAFE ? verdict(ASK) : v;
   }
   if (['eval', 'source', '.'].includes(name)) return verdict(ASK);
@@ -296,16 +349,42 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   }
   // Any path that looks like a secret, in any command, means no: also where a symlink leads, and every file a
   // wildcard would match (~/.ss*/id_* matches no rule as written, but the shell turns it into ~/.ssh/id_rsa).
-  for (const a of pathArgs) {
+  // A .key passes only as a Keynote presentation, where the command takes its arguments as files (FILE_ARGS; not
+  // through xargs, which adds words from its input, nor with cp -t or mv -t, which name the folder first), the folder
+  // is sure and the word is the path the shell opens (asWritten); or as the new name presentations are moved or copied
+  // to, with nothing there yet.
+  const files = FILE_ARGS.has(name) && opts.sure !== false && apart(text) && !ws.slice(0, ws.length - args.length).some((w) => path.basename(w) === 'xargs')
+    && !(['mv', 'cp'].includes(name) && args.some((a) => /^(-[a-zA-Z]*t|--t)/.test(a)));
+  const raw = files ? (text.match(WORD) ?? []).slice(ws.length - args.length) : [], asIs = (i, glob) => files && asWritten(raw[i] ?? '', glob);
+  const plain = [...pathArgs.entries()].filter(([i, x]) => !x.startsWith('-') && !/^(\d*|&)[<>]/.test(args[i]));
+  const keynote = ([i, x]) => asIs(i) && bothOf(norm(x, home)).every(isKeynote);
+  const fresh = ([i, x]) => asIs(i) && bothOf(norm(x, home)).every((n) => { try { fs.lstatSync(n); return false; } catch (e) { return e.code === 'ENOENT'; } });
+  const renamed = ['mv', 'cp', 'ditto'].includes(name) && plain.length >= 2 && KEY_FILE.test(plain.at(-1)[1]) && plain.slice(0, -1).every(keynote) && fresh(plain.at(-1)) ? plain.at(-1)[0] : -1;
+  // Moved or copied into a folder, a presentation keeps its name there: that must be free or another presentation,
+  // never a key it would overwrite. Returns that key's path, or null.
+  const into = ['mv', 'cp', 'ditto'].includes(name) && plain.length >= 2 ? norm(plain.at(-1)[1], home) : null;
+  const clobbers = (x) => {
+    const n = into && path.join(into, path.basename(norm(x, home)));
+    if (!n || !KEY_FILE.test(n)) return null;
+    try { if (!fs.statSync(into).isDirectory()) return null; } catch { return null; }
+    try { fs.lstatSync(n); } catch (e) { return e.code === 'ENOENT' ? null : n; }
+    return keyFile(bothOf(n)) ? n : null;
+  };
+  for (const [i, a] of pathArgs.entries()) {
     if (!/[/~.]/.test(a) || a.startsWith('-') && !a.includes('=')) continue;
     const t = a.includes('=') ? a.split('=').slice(1).join('=') : a;
     if (/^[a-z]+:\/\//i.test(t)) continue;
-    const isSecret = (x) => bothOf(norm(x, home)).some((n) => SECRET.some((re) => re.test(rel(n, home)) || re.test(n))) || SECRET.some((re) => re.test(x));
-    if (isSecret(t)) return verdict(BLOCK, `${t} holds passwords or keys, so I never touch it.`);
+    // ok: a Keynote presentation passes here; isNew: this is the new name above.
+    const isSecret = (x, ok = false, isNew = false) => { const all = bothOf(norm(x, home)); return all.some((n) => SECRET.some((re) => re.test(rel(n, home)) || re.test(n))) || SECRET.some((re) => re.test(x)) || (KEY_FILE.test(x) || all.some((n) => KEY_FILE.test(n))) && !isNew && !(ok && !keyFile(all)); };
+    if (isSecret(t, t === a && asIs(i), t === a && i === renamed)) return verdict(BLOCK, `${t} holds passwords or keys, so I never touch it.`);
+    const over = t === a && clobbers(t);
+    if (over) return verdict(BLOCK, `${over} holds passwords or keys, so I never touch it.`);
     if (/[*?[]/.test(t)) {
       const hits = globHits(t, home, cwd);
       if (hits === null) return verdict(ASK, `I can't tell which files ${t} would match.`);
-      if (hits.some(isSecret)) return verdict(BLOCK, `${t} matches files with passwords or keys, so I never touch it.`);
+      if (hits.some((h) => isSecret(h, t === a && asIs(i, true)))) return verdict(BLOCK, `${t} matches files with passwords or keys, so I never touch it.`);
+      const hit = hits.map(clobbers).find(Boolean);
+      if (hit) return verdict(BLOCK, `${hit} holds passwords or keys, so I never touch it.`);
     }
   }
   // Making folders is like write_file making a new file: fine where writing is, a yes elsewhere, never where it's blocked.
@@ -362,8 +441,9 @@ function unrollLoop(s) {
   return pre + vals.map((x) => body.replace(new RegExp(`\\$\\{?${v}\\}?(?!\\w)`, 'g'), x)).join(' && ') + post;
 }
 
-/** `cwd`: the folder the command starts in (default home); `own`: the runner's own folder (see checkWrite). */
-export function classifyCommand(cmd, home, { exists, cwd: start = null, own = null } = {}) {
+/** `cwd`: the folder the command starts in (default home); `own`: the runner's own folder (see checkWrite); `sure`:
+ *  false when that folder isn't certain (a shell inside a command, after a change of folder it couldn't follow). */
+export function classifyCommand(cmd, home, { exists, cwd: start = null, own = null, sure = true } = {}) {
   home = slash(home);
   const s0 = String(cmd ?? '').trim();
   const s = unrollLoop(s0) ?? s0;
@@ -378,9 +458,11 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   if (!parts) return verdict(ASK, "I couldn't read that command clearly.");
   let level = SAFE, reason = '';
   // The folder each part runs in, so relative paths after a cd are checked where they really point. null: unknown.
+  // sure: every change of folder so far was a plain cd followed here (not pushd, or a cd inside ( ), { } or another
+  // command), so a relative .key is the file the shell opens.
   let cwd = start ? norm(start, home) : home;
   for (const p of parts) {
-    let v = checkSimple(p.text, p.pipeIn, home, cwd ?? home, { own });
+    let v = checkSimple(p.text, p.pipeIn, home, cwd ?? home, { own, sure: sure && cwd != null });
     if (cwd == null && v.level === SAFE) v = verdict(ASK, "I can't tell which folder that runs in.");
     for (const r of redirectTargets(p.text)) {
       const t = /^~/.test(r) || isAbs(slash(r)) ? r : path.join(cwd ?? home, slash(r));
@@ -394,7 +476,8 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
       if (!t || t === '~') cwd = home;
       else if (cwd == null || /[$`*?]/.test(t) || t === '-') cwd = null;
       else cwd = norm(/^~/.test(t) || isAbs(slash(t)) ? t : path.join(cwd, slash(t)), home);
-    }
+      if (ws.length > 2 || /^-/.test(t ?? '') || !apart(p.text) || !asWritten((p.text.match(WORD) ?? [])[1] ?? '')) sure = false;
+    } else if (/(^|[\s(){}])(cd|pushd|popd|chdir)(?=$|[\s(){};])/.test(p.text)) sure = false;
     if (v.level === BLOCK) return v;
     if (v.level === ASK && level === SAFE) { level = ASK; reason = v.reason; }
   }

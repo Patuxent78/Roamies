@@ -571,3 +571,112 @@ console.log('safety loophole tests: passed');
     assert.match(checkRead(HOME, HOME, { recursive: true }).reason, /mdfind/);
   } finally { Object.defineProperty(process, 'platform', { value: real }); }
 }
+
+// Keynote presentations end in .key like private keys. One that really is a presentation (a zip that lists Keynote's
+// Index/*.iwa, or the older package folder) can be read, listed, moved and copied, also to a new .key name; a key,
+// anything that only looks like a presentation, and anything that can't be checked stay blocked.
+{
+  const home = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), 'roamies-keynote-')));
+  const put = (n, data) => { fs.mkdirSync(nodePath.dirname(nodePath.join(home, n)), { recursive: true }); fs.writeFileSync(nodePath.join(home, n), data); };
+  // A zip of empty files, stored as Keynote stores them: each file's header, then the list of files, then its end.
+  // `pad`: that many bytes before the list, like a presentation's pictures and movies.
+  const zip = (names, pad = 0) => {
+    const parts = [], list = [];
+    let at = 0;
+    for (const n of names) {
+      const name = Buffer.from(n), local = Buffer.alloc(30), entry = Buffer.alloc(46);
+      local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(name.length, 26);
+      entry.writeUInt32LE(0x02014b50, 0); entry.writeUInt16LE(20, 4); entry.writeUInt16LE(20, 6); entry.writeUInt16LE(name.length, 28); entry.writeUInt32LE(at, 42);
+      parts.push(local, name); list.push(entry, name); at += 30 + name.length;
+    }
+    const dir = Buffer.concat(list), end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(names.length, 8); end.writeUInt16LE(names.length, 10); end.writeUInt32LE(dir.length, 12); end.writeUInt32LE(at + pad, 16);
+    return Buffer.concat([...parts, Buffer.alloc(pad), dir, end]);
+  };
+  const talk = zip(['Index/Document.iwa', 'Index/Slide-1.iwa', 'Metadata/Properties.plist', 'preview.jpg']);
+  const pem = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----\n';
+  put('Talk.key', talk); put('Talks/Q3 Review (final).KEY', talk); put('Talks/notes.txt', 'hi'); put('notes.txt', 'hi');
+  put('Old.key/Index.zip', zip(['Index/Document.iwa'])); put('Older.key/Index/Document.iwa', ''); // saved as a package folder
+  put('server.key', pem); put('keys/Talk.key', pem); put('~/Talk.key', pem); put('empty.key', ''); put('server.pem', pem); put('deck.pem', talk); put('deck.p12', talk);
+  put('photos.key', zip(['DCIM/1.jpg'])); put('nested.key', zip(['Data/Index/Document.iwa'])); put('cut.key', talk.subarray(0, 64));
+  put('folder.key/readme.txt', 'x'); put('.ssh/Talk.key', talk); put('Library/Containers/com.apple.iWork.Keynote/Data/Talk.key', talk);
+  put('keys/Q3 Review (final).KEY', pem); put('Archive/Talk.key', talk);
+  let links = true; // Windows may not allow symlinks without extra rights: those cases are skipped there
+  try {
+    fs.symlinkSync(nodePath.join(home, 'server.key'), nodePath.join(home, 'link.key'));
+    fs.symlinkSync(nodePath.join(home, 'Talk.key'), nodePath.join(home, 'alias.key'));
+    fs.symlinkSync(nodePath.join(home, 'server.key'), nodePath.join(home, 'harmless.txt'));
+    fs.symlinkSync(nodePath.join(home, 'gone.key'), nodePath.join(home, 'dangling.key'));
+  } catch (e) { if (process.platform !== 'win32') throw e; links = false; console.log('keynote symlink cases skipped:', e.code); }
+  const bad = [];
+  const check = (label, fn, table) => { for (const [x, want] of table) { const v = fn(x); if (v.level !== want) bad.push(`${label}: ${JSON.stringify(x)} → ${v.level} (${v.reason}), wanted ${want}`); } };
+  check('keynote read', (p) => checkRead(p, home), [
+    ['~/Talk.key', SAFE], ['~/Talks/Q3 Review (final).KEY', SAFE], ['~/Old.key', SAFE], ['~/Older.key', SAFE],
+    ['~/server.key', BLOCK], ['~/empty.key', BLOCK], ['~/photos.key', BLOCK], ['~/nested.key', BLOCK], ['~/cut.key', BLOCK], ['~/folder.key', BLOCK],
+    ['~/missing.key', BLOCK], ['~/missing.KEY', BLOCK], ['~/.ssh/Talk.key', BLOCK], ['~/Library/Containers/com.apple.iWork.Keynote/Data/Talk.key', BLOCK],
+    // The other key files are blocked as before, even shaped like a presentation.
+    ['~/server.pem', BLOCK], ['~/deck.pem', BLOCK], ['~/deck.p12', BLOCK], ['~/missing.pfx', BLOCK], ['~/missing.keystore', BLOCK], ['~/missing.jks', BLOCK],
+    ...(links ? [['~/link.key', BLOCK], ['~/alias.key', SAFE], ['~/harmless.txt', BLOCK], ['~/dangling.key', BLOCK]] : []),
+  ]);
+  check('keynote write', (p) => checkWrite(p, home, { exists: fs.existsSync(nodePath.join(home, p.slice(2))) }), [
+    ['~/Talk.key', ASK], ['~/new.key', BLOCK], ['~/server.key', BLOCK], ['~/empty.key', BLOCK],
+  ]);
+  // The open tool and file links in replies go by checkRead: a presentation isn't refused as a key, a key still is.
+  // (Temp folders are system paths to checkOpen on macOS, so for presentations only the reason is compared.)
+  for (const p of ['~/Talk.key', '~/Old.key']) { const v = checkOpen(p, home); if (/passwords or keys/.test(v.reason ?? '')) bad.push(`open ${p}: ${v.reason}`); }
+  if (!/passwords or keys/.test(checkOpen('~/server.key', home).reason ?? '')) bad.push('open ~/server.key is not refused as a key');
+  check('keynote commands', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [
+    // Looking at, opening, moving and copying presentations, named or by wildcard, also to a new .key name.
+    ['ls -la ~/Talk.key', SAFE], ['ls ~/Talks/*', SAFE], ['stat ~/Old.key', SAFE], ['file "Talks/Q3 Review (final).KEY"', SAFE],
+    ['open ~/Talk.key', ASK], ['mv ~/Talk.key ~/Talks/', ASK], ['mv ~/Talk.key ~/Talks/Renamed.key', ASK], ['cp -R ~/Old.key ~/Talks/Copy.key', ASK],
+    ['ditto ~/Talk.key ~/Talks/Backup.key', ASK], ['mv ~/Talk.key ~/Talks/Renamed.key 2>&1', ASK], ['mv "Talks/Q3 Review (final).KEY" ~/Archive.key', ASK],
+    ['cd ~/Talks && mv "Q3 Review (final).KEY" ~/Talk-2.key', ASK],
+    // Keys, and anything that isn't a presentation.
+    ['cat ~/server.key', BLOCK], ['mv ~/server.key ~/Talks/', BLOCK], ['mv ~/Talk.key ~/server.key', BLOCK], ['cp ~/server.key ~/new.key', BLOCK],
+    ['mv ~/notes.txt ~/new.key', BLOCK], ['mv ~/Talk.key ~/server.key ~/Talks/', BLOCK], ['ls ~/*', BLOCK], ['cp ~/photos.key ~/Talks/', BLOCK],
+    ['cd ~/keys && cp Talk.key /tmp/x', BLOCK],
+    // A wildcard ending in .key, or a .key some programs take as a pattern: it can match a key in another folder.
+    ['ls ~/Talks/*.key', BLOCK], ['find ~/keys -name Talk.key', BLOCK], ['grep -rl PRIVATE ~/keys --include=Talk.key', BLOCK],
+    ['du -I Talk.key ~/keys', BLOCK],
+    // Moved or copied into a folder, a presentation keeps its name: never over a key of that name there (over another
+    // presentation is fine).
+    ['cp ~/Talk.key ~/keys/', BLOCK], ['mv ~/Talk.key ~/keys', BLOCK], ['ditto ~/Talk.key ~/keys/', BLOCK], ['cd ~/keys && cp ~/Talk.key .', BLOCK],
+    ['cp ~/Talks/* ~/keys/', BLOCK], ['cp ~/Talk.key ~/Archive/', ASK], ['cp ~/Talks/* ~/Archive/', ASK],
+    // xargs adds words from its input, and cp -t and mv -t name the folder first (ls -t only sorts).
+    ['xargs cp ~/Talk.key ~/Talks/Renamed.key', BLOCK], ['xargs ls ~/Talk.key', BLOCK], ['cp -t ~/keys ~/Talk.key', BLOCK],
+    ['mv --target-directory=/tmp ~/Talk.key', BLOCK], ['ls -lt ~/Talk.key', SAFE],
+    // Words the shell would take to another file: a variable, braces, .., a quoted ~, a part glued to quotes, or a
+    // change of folder it can't follow (Talk.key in ~ is a presentation; in ~/keys and in a folder named "~", a key).
+    ['mv $HOME/Talk.key ~/Talks/', BLOCK], ['cp ~/Talk.key ~/Talks/{a,b}.key', BLOCK], ['cp ~/Talks/../Talk.key /tmp/x', BLOCK],
+    ['cp "~/Talk.key" /tmp/x', BLOCK], ['cp ""~/Talk.key /tmp/x', BLOCK], ['cd "~" && cp Talk.key /tmp/x', BLOCK],
+    ['pushd ~/keys && cp Talk.key /tmp/x', BLOCK], ['pushd ~/keys && bash -c "cp Talk.key /tmp/x"', BLOCK],
+    ['{ cd ~/keys; cp Talk.key /tmp/x; }', BLOCK], ['bash -c "cd ~/keys && cp Talk.key /tmp/x"', BLOCK],
+    // A cd the shell refuses (one word too many) leaves it in ~/keys.
+    ['cd ~/keys; cd ~ x; cp Talk.key /tmp/x', BLOCK],
+    ...(links ? [['cp ~/link.key /tmp/x', BLOCK], ['cp ~/Talk.key ~/dangling.key', BLOCK], ['mv ~/alias.key ~/Talks/', ASK]] : []),
+  ]);
+  // The key a copy would overwrite is named.
+  if (!/keys\/Q3 Review \(final\)\.KEY/.test(classifyCommand('cp ~/Talks/* ~/keys/', home).reason)) bad.push('the key cp would overwrite is not named');
+  // Only the end of a big presentation is read (not its 4 MB of pictures), and other apps' data isn't opened at all.
+  {
+    const { openSync, readSync } = fs, opened = [];
+    let bytes = 0;
+    put('Big.key', zip(['Index/Document.iwa', 'Data/movie.mov'], 4 << 20));
+    fs.openSync = (p, ...rest) => { opened.push(String(p)); return openSync(p, ...rest); };
+    fs.readSync = (...a) => { const n = readSync(...a); bytes += n; return n; };
+    try {
+      if (checkRead('~/Big.key', home).level !== SAFE) bad.push('a big presentation is blocked');
+      if (bytes > 100_000) bad.push(`checking a big presentation read ${bytes} bytes of it`);
+      opened.length = 0;
+      checkRead('~/Library/Containers/com.apple.iWork.Keynote/Data/Talk.key', home);
+      if (opened.length) bad.push(`opened another app's data to check it: ${opened.join(', ')}`);
+      // A copy or move with no .key in it opens nothing.
+      opened.length = 0;
+      classifyCommand('cp ~/notes.txt ~/Talks/notes-2.txt', home);
+      if (opened.length) bad.push(`opened files to check a copy with no .key in it: ${opened.join(', ')}`);
+    } finally { Object.assign(fs, { openSync, readSync }); }
+  }
+  fs.rmSync(home, { recursive: true, force: true });
+  assert.equal(bad.length, 0, `\n${bad.join('\n')}`);
+  console.log('keynote safety tests: passed');
+}
