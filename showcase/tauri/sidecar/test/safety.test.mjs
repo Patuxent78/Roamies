@@ -782,7 +782,7 @@ console.log('safety loophole tests: passed');
     // It can't end in .key (a number, or signs the shell keeps as written), or nothing there can: as on main.
     ['cat ~/{notes,todo}.txt', SAFE], ['cat ~/notes$Z.txt', BLOCK], ["cat ~/server.ke'$Z'y", SAFE], [String.raw`echo $'\x41'`, SAFE],
     ['cat ~/server.ke$#y', SAFE], ['cat ~/server.ke$?y', SAFE], ['cat ~/server.key,', SAFE], ['cat ~/server.key:', SAFE], ['cat "$HOME"/*.txt', SAFE],
-    ['cat $HOME/notes.txt', SAFE], ['ls "$HOME"', SAFE], ['ls $TMPDIR', SAFE], ['echo $PATH', SAFE], ["grep '$F' ~/notes.txt", SAFE],
+    ['cat $HOME/notes.txt', SAFE], ['ls "$HOME"', SAFE], ["grep '$F' ~/notes.txt", SAFE],
     ['cat ~/notes.txt | wc -l', SAFE], ['find ~/Talks -name "*.txt" -exec wc -l {} \\;', ASK], ['cat ~/Talks/*.txt', SAFE],
     // A wildcard is matched against the files there: blocked when one is a .key (or a link to one).
     ['cat ~/server.k?y', BLOCK], ['cat ~/*.?ey', BLOCK], ['cat ~/server.k[e]y', BLOCK], ['ls ~/[r-t]*', BLOCK], ['cat ~/server.ke^y', BLOCK],
@@ -815,7 +815,7 @@ console.log('safety loophole tests: passed');
   // Sixth review: the check fails closed. Each of these ran or only asked before; all are blocked. USER empty and
   // TMPDIR unset, as on most Linux.
   {
-    const was = process.env.TMPDIR, user = process.env.USER;
+    const was = process.env.TMPDIR, user = process.env.USER, envPath = process.env.PATH;
     delete process.env.TMPDIR; process.env.USER = '';
     try {
       check('sixth review', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [
@@ -848,12 +848,14 @@ console.log('safety loophole tests: passed');
         // A long number range beside a wildcard isn't matched.
         ['ls ~/s{1..300}*', BLOCK],
       ]);
-      // With TMPDIR set, ~/server.ke${TMPDIR}y can't end in .key: main's verdict.
-      process.env.TMPDIR = '/tmp/x';
-      check('sixth review, TMPDIR set', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [['cat ~/server.ke${TMPDIR}y', SAFE], ['ls $TMPDIR', SAFE]]);
+      // With TMPDIR and PATH set (as on a Mac), their values are known: main's verdict. (On Windows a short name like
+      // RUNNER~1 in PATH is a zsh wildcard, so PATH is set here.)
+      process.env.TMPDIR = '/tmp/x'; process.env.PATH = '/usr/bin:/bin';
+      check('sixth review, TMPDIR set', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [['cat ~/server.ke${TMPDIR}y', SAFE], ['ls $TMPDIR', SAFE], ['echo $PATH', SAFE]]);
     } finally {
       if (was === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = was;
       if (user === undefined) delete process.env.USER; else process.env.USER = user;
+      process.env.PATH = envPath;
     }
   }
   // Every printable ASCII sign that isn't allowed in a name (all but letters, digits and - _ . /; a space splits a
