@@ -585,7 +585,8 @@ function braceParts(body) {
   if (!n && !a) return null;
   const [x, y] = n ? [Number(n[1]), Number(n[2])] : [a[1].charCodeAt(0), a[2].charCodeAt(0)];
   const step = Math.abs(Number((n ?? a)[3] ?? 1)) || 1, out = [];
-  if (Math.abs(y - x) / step > 1000) return n ? ['0'] : null; // a long run of numbers: digits all the same here
+  // A long run of numbers: here all digits are alike, so one stands for them (but a wildcard beside it isn't matched).
+  if (Math.abs(y - x) / step >= 256) return n ? Object.assign(['0'], { approx: true }) : null;
   const width = n && /^-?0\d/.test(n[1] + ' ' + n[2]) ? Math.max(n[1].length, n[2].length) : 0;
   for (let v = x; x <= y ? v <= y : v >= y; v += x <= y ? step : -step) out.push(n ? String(v).padStart(width, '0') : String.fromCharCode(v));
   return out;
@@ -604,6 +605,7 @@ function braces(w, out = [], depth = 0) {
     if (w[e - 1] !== '}' || e - 1 <= i) continue;
     const parts = braceParts(w.slice(i + 1, e - 1));
     if (!parts) continue;
+    if (parts.approx) out.approx = true;
     for (const p of parts) if (!braces(w.slice(0, i) + p + w.slice(e), out, depth + 1)) return null;
     return out;
   }
@@ -625,13 +627,13 @@ function shellBuilt(s, home, cwd, nested = false, depth = 0) {
   for (const { w: w0, alone } of shellWords(s)) {
     const vs = braces(w0);
     for (const w of vs ?? [w0]) {
-      const v = word(w, alone, vs !== null && (vs.length > 1 || w !== w0), vs === null);
+      const v = word(w, alone, vs !== null && (vs.length > 1 || w !== w0), vs === null, !!vs?.approx);
       if (v) return v;
     }
   }
   return '';
 
-  function word(w, alone, expanded, rawBraces) {
+  function word(w, alone, expanded, rawBraces, approx) {
     const pieces = [], pat = [];
     let inner = '', nul = false, patOK = true, zAt = -1;
     const lit = (t, quoted = false) => {
@@ -755,7 +757,7 @@ function shellBuilt(s, home, cwd, nested = false, depth = 0) {
       // match anything, so match that wider wildcard; not when a / follows.
       let p = pat;
       if (zAt >= 0) { const slash = pat.lastIndexOf('/', zAt); p = pat.slice(zAt).includes('/') ? null : [...pat.slice(0, Math.max(zAt - 1, slash + 1)), '*']; }
-      const hits = cwd && p ? globHits(p.join(''), home, cwd) : null;
+      const hits = cwd && p && !approx ? globHits(p.join(''), home, cwd) : null;
       if (hits && !hits.some((h) => bothOf(norm(h, home)).some((n) => KEY_FILE.test(n)))) return '';
       if (hits) return { level: BLOCK, reason: `${name} matches a .key file, which may be a private key, so I never touch it.` };
     }

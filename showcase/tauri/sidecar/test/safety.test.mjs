@@ -844,7 +844,9 @@ console.log('safety loophole tests: passed');
         // An unquoted gap can split the word: Z='x ~/server.key y' makes ~/server.key a word of its own.
         ['cat ~/notes$Z.txt', BLOCK], ['cat $(echo ~/notes.txt)', BLOCK],
         // Numbers stay numbers: main's verdict.
-        ['F=5; echo $((F*2))', ASK], ['for i in 1 2 3; do echo $((i*2)); done', ASK], ['echo $[COLUMNS/2]', SAFE],
+        ['F=5; echo $((F*2))', ASK], ['for i in 1 2 3; do echo $((i*2)); done', ASK], ['echo $[COLUMNS/2]', SAFE], ['echo {1..500}', SAFE],
+        // A long number range beside a wildcard isn't matched.
+        ['ls ~/s{1..300}*', BLOCK],
       ]);
       // With TMPDIR set, ~/server.ke${TMPDIR}y can't end in .key: main's verdict.
       process.env.TMPDIR = '/tmp/x';
