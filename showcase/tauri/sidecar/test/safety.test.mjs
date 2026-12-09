@@ -808,7 +808,52 @@ console.log('safety loophole tests: passed');
   check('same as main, plain folder', (x) => classifyCommand(x, home, { exists: fs.existsSync, cwd: nodePath.join(home, 'plain') }), [
     ['echo $?', SAFE], ['echo "done!"', SAFE], ['ls [a-c]*', SAFE], ['ls Makefile*', SAFE], ['git log --author=mike', SAFE],
     ["mdfind \"kMDItemKind == 'Keynote Presentation'\"", SAFE],
+    // Sixth review: braces written out, and python or node code that isn't shell words.
+    ['ls ~/notes.{txt,md}', SAFE], ['echo {1..5}', SAFE], ['echo {a,b,c}', SAFE], ['echo {01..10..3}', SAFE],
+    ["python3 -c 'print(d.key)'", ASK], ["node -e 'console.log(o.key)'", ASK],
   ]);
+  // Sixth review: the check fails closed. Each of these ran or only asked before; all are blocked. USER empty and
+  // TMPDIR unset, as on most Linux.
+  {
+    const was = process.env.TMPDIR, user = process.env.USER;
+    delete process.env.TMPDIR; process.env.USER = '';
+    try {
+      check('sixth review', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [
+        // A NUL ends the name there (bash: the $'...'; zsh: the word).
+        [String.raw`cat ~/server.key$'\0x'`, BLOCK], [String.raw`cat ~/server.key$'\x00x'`, BLOCK], [String.raw`cat ~/server.key$'\u0000x'`, BLOCK],
+        [String.raw`cat ~/server.key$'\c@x'`, BLOCK], [String.raw`cat ~/server.ke$'y\0.txt'`, BLOCK], [String.raw`cat ~/server.key$'\000'`, BLOCK],
+        [String.raw`cat "$HOME"/server.key$'\0'`, BLOCK], [String.raw`cp ~/server.k$'ey\x00.txt' /tmp/x`, BLOCK],
+        // A known variable that is unset or empty is a gap, as is any other.
+        ['cat ~/server.ke${TMPDIR}y', BLOCK], ['cat ~/server.ke"$TMPDIR"y', BLOCK], ['cat ~/server.ke"$USER"y', BLOCK], ['cat ~/server.ke${USER}y', BLOCK],
+        ['cat ~/server.ke${NOPE}y', BLOCK], ["cat ~/server.ke$TMPDIR'y'", BLOCK], ['cat ~/server.key${TMPDIR}', BLOCK],
+        // A known variable the line sets some other way than NAME= (zsh ${NAME::=...}; ${NAME:=...} and ${NAME=...}).
+        ['echo ${USER::=~/server.k}x; cat ${USER}ey', BLOCK], ['echo ${LOGNAME::=~/server.k}x; cat ${LOGNAME}ey', BLOCK],
+        ['echo ${TMPDIR:=~/server.k}; cat ${TMPDIR}ey', BLOCK], ['echo ${TMPDIR=~/server.k}; cat ${TMPDIR}ey', BLOCK],
+        ['echo ${SHELL::=~/server.key} >/dev/null; cat $SHELL', BLOCK], [': ${x:=~/server.k}; cat ${x}ey', BLOCK], ['read USER; cat ~/server.ke${USER}y', BLOCK],
+        // Arithmetic that prints letters (zsh [##36]) or a last dot (zsh $((1.0)) is "1."); $((...)) that is $( (...) ).
+        ['cat ~/server.$[[##36]26458]', BLOCK], ['cat ~/server.k$[[##36]538]', BLOCK], ['cat ~/server.$(([##36]26458))', BLOCK],
+        ['cat ~/server.$(( [#36] 26458 ))', BLOCK], ['cat ~/server$((1.0))key', BLOCK], ['cat ~/server$[1.0]key', BLOCK], ['cat ~/server$((1e5))key', BLOCK],
+        ['cat ~/server$((echo .key) )', BLOCK], ['cat ~/server$((echo .ke)y)', BLOCK], ["F='a[$(cat ~/notes.txt)]'; echo $[F]", BLOCK], ['F=x; echo $((F))', BLOCK],
+        // Wildcards that can reach ~/server.key: not matched here (zsh qualifiers, **, after pushd), or matched once the
+        // quotes and $HOME are read.
+        ['cat ~/*(.)', BLOCK], ['cat ~/*(om[1])', BLOCK], ["cat ~/s''*", BLOCK], ['cat ~/"s"*', BLOCK], ["cd ~ && cat s''*", BLOCK],
+        ['cat ~/**', BLOCK], ['cat ~/**/*', BLOCK], ['cat "$HOME"/s*', BLOCK], ['cat $HOME/s*', BLOCK], ['pushd ~ && cat s*', BLOCK], ['cat ~/server^', BLOCK],
+        // All four last characters from gaps.
+        ['cat ~/server{.,}{k,}{ey,}', BLOCK], ['cat ~/server${:-.}${:-k}${:-e}${:-y}', BLOCK], ['A=.; B=k; C=ey; cat ~/server$A$B$C', BLOCK],
+        [String.raw`cat ~/server$(printf '\x2e\x6b\x65\x79')`, BLOCK], ['cat ~/server$(echo yek. | rev)', BLOCK], ['cat ~/server{.k,}{ey,}', BLOCK],
+        // An unquoted gap can split the word: Z='x ~/server.key y' makes ~/server.key a word of its own.
+        ['cat ~/notes$Z.txt', BLOCK], ['cat $(echo ~/notes.txt)', BLOCK],
+        // Numbers stay numbers: main's verdict.
+        ['F=5; echo $((F*2))', ASK], ['for i in 1 2 3; do echo $((i*2)); done', ASK], ['echo $[COLUMNS/2]', SAFE],
+      ]);
+      // With TMPDIR set, ~/server.ke${TMPDIR}y can't end in .key: main's verdict.
+      process.env.TMPDIR = '/tmp/x';
+      check('sixth review, TMPDIR set', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [['cat ~/server.ke${TMPDIR}y', SAFE], ['ls $TMPDIR', SAFE]]);
+    } finally {
+      if (was === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = was;
+      if (user === undefined) delete process.env.USER; else process.env.USER = user;
+    }
+  }
   // Every printable ASCII sign that isn't allowed in a name (all but letters, digits and - _ . /; a space splits a
   // word), put at each place in a key's name and in a presentation's name. While the name still ends in .key: blocked.
   // After that, signs the shell reads (quotes, \ $ ` * # ^ ~ ( and the ; & | that end a command) are never safe. The
