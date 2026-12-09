@@ -837,7 +837,9 @@ console.log('safety loophole tests: passed');
         // Wildcards that can reach ~/server.key: not matched here (zsh qualifiers, **, after pushd), or matched once the
         // quotes and $HOME are read.
         ['cat ~/*(.)', BLOCK], ['cat ~/*(om[1])', BLOCK], ["cat ~/s''*", BLOCK], ['cat ~/"s"*', BLOCK], ["cd ~ && cat s''*", BLOCK],
-        ['cat ~/**', BLOCK], ['cat ~/**/*', BLOCK], ['cat "$HOME"/s*', BLOCK], ['cat $HOME/s*', BLOCK], ['pushd ~ && cat s*', BLOCK], ['cat ~/server^', BLOCK],
+        ['cat ~/**', BLOCK], ['cat ~/**/*', BLOCK], ['cat "$HOME"/s*', BLOCK], ['cat $HOME/s*', BLOCK], ['pushd ~ && cat s*', BLOCK],
+        // zsh's ^ (extendedglob); on Windows ^ is cmd's escape sign instead.
+        ...(process.platform === 'win32' ? [] : [['cat ~/server^', BLOCK]]),
         // All four last characters from gaps.
         ['cat ~/server{.,}{k,}{ey,}', BLOCK], ['cat ~/server${:-.}${:-k}${:-e}${:-y}', BLOCK], ['A=.; B=k; C=ey; cat ~/server$A$B$C', BLOCK],
         [String.raw`cat ~/server$(printf '\x2e\x6b\x65\x79')`, BLOCK], ['cat ~/server$(echo yek. | rev)', BLOCK], ['cat ~/server{.k,}{ey,}', BLOCK],
