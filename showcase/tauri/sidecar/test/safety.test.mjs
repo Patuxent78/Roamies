@@ -598,7 +598,7 @@ console.log('safety loophole tests: passed');
   const talk = zip(['Index/Document.iwa', 'Index/Slide-1.iwa', 'Metadata/Properties.plist', 'preview.jpg']);
   const pem = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----\n';
   put('Talk.key', talk); put('Talks/Q3 Review (final).KEY', talk); put('Talks/notes.txt', 'hi'); put('notes.txt', 'hi');
-  put('Old.key/Index.zip', zip(['Index/Document.iwa'])); put('Older.key/Index/Document.iwa', ''); // saved as a package folder
+  put('Old.key/Index.zip', zip(['Index/Document.iwa'])); put('Older.key/Index/Document.iwa', '\0iwa'); // saved as a package folder
   put('server.key', pem); put('keys/Talk.key', pem); put('~/Talk.key', pem); put('empty.key', ''); put('server.pem', pem); put('deck.pem', talk); put('deck.p12', talk);
   put('photos.key', zip(['DCIM/1.jpg'])); put('nested.key', zip(['Data/Index/Document.iwa'])); put('cut.key', talk.subarray(0, 64));
   put('folder.key/readme.txt', 'x'); put('.ssh/Talk.key', talk); put('Library/Containers/com.apple.iWork.Keynote/Data/Talk.key', talk);
@@ -745,6 +745,78 @@ console.log('safety loophole tests: passed');
     for (const p of ['~/Desktop/Deck.key', '~/Desktop/My Deck.key']) if (checkRead(p, home).level !== SAFE) bad.push(`read ${p} is not safe`);
     fs.writeFileSync(root, pemRoot);
   }
+  // Third review. Names the shell builds (bash and zsh): a variable, $(...), backticks, <(...), braces, glued quotes,
+  // zsh's modifiers and (e:...) glob qualifier, or names xargs reads. ~/server.key is a key. When the text around it can
+  // finish a .key name it's blocked; when its value could be any name, it asks.
+  check('built names', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [
+    ['cat ~/server.ke${Z}y', BLOCK], ['cat ~/server.ke$Z', BLOCK], ['cat ~/server.k$Z', BLOCK], ['cat ~/server.$Z', BLOCK], ['cat ~/server.${Z:-key}', BLOCK],
+    ['cat ~/server${Z}.key', BLOCK], ['cat ~/server.k${Z}ey', BLOCK], ['cat ~/server.KE${Z}Y', BLOCK], ['cat "$HOME/server.ke${Z}y"', BLOCK], ['cat ~/server.ke"$Z"', BLOCK],
+    ['cat ~/server.ke$(echo y)', BLOCK], ['cat ~/server$(printf .k)ey', BLOCK], ['cat ~/server.ke`echo y`', BLOCK], ['cat ~/server`echo .ke`y', BLOCK],
+    ['cat ~/server$(printf %s .key)', BLOCK], ['cat <(cat ~/server.key)', BLOCK], ['cat ~/server.ke$((1))y', BLOCK], ['cat ~/server.ke$1y', BLOCK],
+    ['cat ~/server.{key,txt}', BLOCK], ['cat ~/server.{txt,key}', BLOCK], ['cat ~/server.k{e,x}y', BLOCK], ['cat ~/server{.k,.t}ey', BLOCK],
+    ['cat ~/server.ke{x..z}', BLOCK], ['cat ~/server.k{a,{e,i}}y', BLOCK], ['cp ~/server.{key,txt} /tmp/x', BLOCK], ['cat ~/.ssh/id_{rsa,ed25519}', BLOCK],
+    // $'...' spells a name with escapes; an apostrophe inside "..." doesn't start a quote.
+    [String.raw`cat ~/server$'\x2ekey'`, BLOCK], [String.raw`cat ~/server$'\056key'`, BLOCK], [String.raw`cat ~/server.ke$'\x79'`, BLOCK],
+    [String.raw`cat ~/.ssh/id_rs$'\x61'`, BLOCK], [String.raw`cat ~/server$'.key'`, BLOCK], [String.raw`echo $'\x41'`, SAFE],
+    [`cat "a'b" ~/server.ke\${Z}y "c'd"`, BLOCK], [`cat "a'b" <(cat ~/server.key) "c'd"`, BLOCK],
+    ['Z=y; cat ~/server.ke$Z', BLOCK], ['bash -c "cat ~/server.ke\${Z}y"', BLOCK], ['zsh -c "cat ~/server.{key,txt}"', BLOCK],
+    // zsh: modifiers on $F, $~F, and a glob qualifier that names another file.
+    ['cat $F:r', ASK], ['cat ~/$F:s/txt/key/', ASK], ['cat ${~F}', ASK], ['cat ~/notes.txt(e:REPLY=~/server.key:)', BLOCK], ['cat ~/notes.txt(e:REPLY=$F:)', ASK],
+    // Glued quotes (blocked since the second review).
+    ['cat ~/server.ke"y"', BLOCK], ["cat ~/server.k'e'y", BLOCK], ['cat ~/"server".key', BLOCK], ["cat ~/server.ke''y", BLOCK], ["cat ~/server.ke'y'$Z", BLOCK],
+    // Its value could be any name: a yes first.
+    ['cat ~/server$EXT', ASK], ['cat "$F"', ASK], ['cat ~/$(ls ~ | head -1)', ASK], ['cat `cat ~/notes.txt`', ASK], ['cat $F:h/notes.txt', ASK],
+    ['find ~/Talks -type f | xargs cat', ASK], ['ls ~/Talks | xargs -I{} cat ~/{}y', ASK], ['HOME=/tmp/x; cat $HOME', ASK],
+    // Nothing that can make a .key: as before.
+    ['cat ~/{notes,todo}.txt', SAFE], ['cat $HOME/notes.txt', SAFE], ['ls "$HOME"', SAFE], ['ls $TMPDIR', SAFE], ['echo $PATH', SAFE], ['echo "$F"', SAFE],
+    ['cat ~/notes$Z.txt', SAFE], ["grep '$F' ~/notes.txt", SAFE], ["cat ~/server.ke'$Z'y", SAFE], // the name is server.ke$Zy, as written ['cat ~/notes.txt | wc -l', SAFE], ['find ~/Talks -name "*.txt" -exec wc -l {} \\;', ASK],
+  ]);
+  // mdls -plist FILE writes FILE.
+  check('mdls -plist', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [
+    ['mdls -plist ~/out.plist ~/notes.txt', ASK], ['mdls -plist - ~/notes.txt', ASK], ['mdls -p ~/out.plist ~/notes.txt', ASK], ['mdls -plist ~/.zshrc ~/notes.txt', BLOCK],
+    ['mdls -plist ~/Talks/out.plist ~/Talk.key', ASK], ['mdls -plist ~/new.key ~/Talk.key', BLOCK], ['mdls -name kMDItemTitle ~/Talk.key', SAFE], ['mdls ~/notes.txt', SAFE],
+  ]);
+  // A package folder counts only if its Index.zip is a Keynote zip (one that lists .iwa files) or its Index/Document.iwa
+  // is a real, non-empty file.
+  put('EmptyZip.key/Index.zip', ''); put('PemZip.key/Index.zip', pem); put('PhotoZip.key/Index.zip', zip(['DCIM/1.jpg'])); put('EmptyIwa.key/Index/Document.iwa', '');
+  put('DirZip.key/Index.zip/Index/Document.iwa', 'x'); put('Pkg.key/Index.zip', zip(['Document.iwa', 'Slide-1.iwa']));
+  check('package folders', (p) => checkRead(p, home), [
+    ['~/EmptyZip.key', BLOCK], ['~/PemZip.key', BLOCK], ['~/PhotoZip.key', BLOCK], ['~/EmptyIwa.key', BLOCK], ['~/DirZip.key', BLOCK],
+    ['~/Pkg.key', SAFE], ['~/Old.key', SAFE], ['~/Older.key', SAFE],
+  ]);
+  // zip64 (over 4 GB): the list is found through the zip64 record; a record that points past the end isn't read.
+  const zip64 = (names, at = null) => {
+    const z = zip(names), end = Buffer.from(z.subarray(z.length - 22)), body = z.subarray(0, z.length - 22), rec = Buffer.alloc(56), loc = Buffer.alloc(20);
+    rec.writeUInt32LE(0x06064b50, 0); rec.writeBigUInt64LE(44n, 4); rec.writeBigUInt64LE(BigInt(names.length), 24); rec.writeBigUInt64LE(BigInt(names.length), 32);
+    rec.writeBigUInt64LE(BigInt(end.readUInt32LE(12)), 40); rec.writeBigUInt64LE(BigInt(end.readUInt32LE(16)), 48);
+    loc.writeUInt32LE(0x07064b50, 0); loc.writeBigUInt64LE(BigInt(at ?? body.length), 8); loc.writeUInt32LE(1, 16);
+    end.writeUInt32LE(0xffffffff, 12); end.writeUInt32LE(0xffffffff, 16);
+    return Buffer.concat([body, rec, loc, end]);
+  };
+  put('big64.key', zip64(['Index/Document.iwa'])); put('bad64.key', zip64(['Index/Document.iwa'], 1 << 30)); put('photos64.key', zip64(['DCIM/1.jpg']));
+  check('zip64', (p) => checkRead(p, home), [['~/big64.key', SAFE], ['~/bad64.key', BLOCK], ['~/photos64.key', BLOCK]]);
+  // Hard links: what counts is what's in the file, whatever its name.
+  let hard = true;
+  try { fs.linkSync(nodePath.join(home, 'server.key'), nodePath.join(home, 'hard.key')); fs.linkSync(nodePath.join(home, 'Talk.key'), nodePath.join(home, 'hardtalk.key')); }
+  catch (e) { hard = false; console.log('keynote hard link cases skipped:', e.code); }
+  // Names with an apostrophe, quoted full paths, //, /./ and ~user.
+  put("Talks/Tim's Talk.key", talk); put("keys/Tim's Talk.key", pem); put('Talks/Hi! Talk.key', talk); put('Talks/100% Talk.key', talk); put('Talks/$5 Talk.key', talk);
+  check('names and paths', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [
+    ...(hard ? [['ls ~/hardtalk.key', SAFE], ['cp ~/hard.key /tmp/x', BLOCK], ['cat ~/hard.key', BLOCK]] : []),
+    // An apostrophe inside "..." is as written to every shell.
+    [`ls "${H}/Talks/Tim's Talk.key"`, SAFE], [`mv "${H}/Talks/Tim's Talk.key" ~/Archive/`, ASK], [`ls "${H}/keys/Tim's Talk.key"`, BLOCK],
+    [`ls "${H}/Talks/Tim"'s Talk.key'`, BLOCK],
+    // Still blocked: ! (history expansion in an interactive shell), % (a variable to Windows' cmd), $ (a variable in "...").
+    [`ls "${H}/Talks/Hi! Talk.key"`, BLOCK], [`ls '${H}/Talks/100% Talk.key'`, BLOCK], [`ls '${H}/Talks/$5 Talk.key'`, BLOCK],
+    // grep "obj\.key": blocked before these changes too (a word ending in .key), and still.
+    ['grep "obj\\.key" src', BLOCK], ['grep obj.key src', BLOCK],
+    // Quoted full paths are what the shell passes; a quoted ~ is a folder named ~ to the shell, so it's blocked.
+    [`ls "${H}/Talk.key"`, SAFE], [`ls '${H}/Talk.key'`, SAFE], [`cat "${H}/server.key"`, BLOCK], ['ls "~/Talk.key"', BLOCK], ["ls '~/Talk.key'", BLOCK], ['ls "~"/Talk.key', BLOCK],
+    ['ls ~//Talk.key', SAFE], [`ls ${H}//Talk.key`, SAFE], ['ls ~/./Talk.key', SAFE], [`ls ${H}/./Talks/../Talk.key`, BLOCK],
+    ['cat ~//server.key', BLOCK], ['cat ~/./server.key', BLOCK], ['cp ~/Talk.key ~//keys/', BLOCK], ['cp ~/Talk.key ~/./keys/', BLOCK],
+    ['ls ~root/Talk.key', BLOCK], ['ls ~nobody/Talk.key', BLOCK], ['ls ~+/Talk.key', BLOCK], ['ls ~-/Talk.key', BLOCK], ['ls ~$USER/Talk.key', BLOCK],
+  ]);
+  if (hard) check('hard links', (p) => checkRead(p, home), [['~/hard.key', BLOCK], ['~/hardtalk.key', SAFE]]);
   // The key a copy would overwrite is named.
   if (!/keys\/Q3 Review \(final\)\.KEY/.test(classifyCommand(`cp "${H}/Talks/Q3 Review (final).KEY" ~/keys/`, home).reason)) bad.push('the key cp would overwrite is not named');
   // Only the end of a big presentation is read (not its 4 MB of pictures), and other apps' data isn't opened at all.

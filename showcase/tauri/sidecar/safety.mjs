@@ -79,16 +79,18 @@ function realOf(abs, depth = 0) {
 const samePath = (a, b) => { const k = (p) => (process.platform === 'win32' ? p.replace(/^[a-z]:(?=\/)/i, '').toLowerCase() : p); return k(a) === k(b); };
 const bothOf = (abs) => { const r = realOf(abs); return samePath(r, abs) ? [abs] : [abs, r]; };
 // A Keynote presentation: a zip whose list of files has Keynote's Index/*.iwa in it, or (saved the older way) a
-// folder holding Index.zip or Index/Document.iwa, not links (making one needs a yes: see checkWrite and checkSimple). A key never is one: PEM is
+// folder holding an Index.zip that is such a zip itself, or a non-empty Index/Document.iwa; not links (making one needs a
+// yes: see checkWrite and checkSimple). A folder is never a key file itself; this only keeps a made-up one (an empty
+// Index.zip) from passing as a presentation. `inner`: that Index.zip, which may list its .iwa files without Index/. A key never is one: PEM is
 // text, DER and PKCS#12 aren't zips. Reads 4 bytes, the zip's last 64 KB and at most 1 MB of its list. Other apps'
 // data isn't opened to check (macOS privacy prompts), and a file iCloud hasn't downloaded (no blocks on disk yet)
 // isn't fetched just for this.
-function isKeynote(p) {
+function isKeynote(p, inner = false) {
   let fd;
   try {
     if (PRIVATE.some((re) => re.test(p))) return false;
-    const st = fs.statSync(p), has = (n, dir) => { try { const s = fs.lstatSync(path.join(p, n)); return dir ? s.isDirectory() : s.isFile(); } catch { return false; } };
-    if (st.isDirectory()) return has('Index.zip', false) || has('Index/Document.iwa', false);
+    const st = fs.statSync(p), has = (n) => { try { const s = fs.lstatSync(path.join(p, n)); return s.isFile() && s.size > 0; } catch { return false; } };
+    if (st.isDirectory()) return !inner && (has('Index.zip') && isKeynote(path.join(p, 'Index.zip'), true) || has('Index/Document.iwa'));
     if (!st.isFile() || (process.platform === 'darwin' && st.blocks === 0)) return false;
     fd = fs.openSync(p, 'r');
     const head = Buffer.alloc(4);
@@ -106,7 +108,7 @@ function isKeynote(p) {
     const list = Buffer.alloc(Math.min(size, 1 << 20)), got = list.length ? fs.readSync(fd, list, 0, list.length, at) : 0;
     for (let i = 0; i + 46 <= got && list.readUInt32LE(i) === 0x02014b50;) {
       const len = list.readUInt16LE(i + 28);
-      if (/^Index\/.+\.iwa$/.test(list.toString('latin1', i + 46, i + 46 + len))) return true;
+      if ((inner ? /^(Index\/)?[^/]+\.iwa$/ : /^Index\/.+\.iwa$/).test(list.toString('latin1', i + 46, i + 46 + len))) return true;
       i += 46 + len + list.readUInt16LE(i + 30) + list.readUInt16LE(i + 32);
     }
     return false;
@@ -229,6 +231,7 @@ function sideEffect(name, args) {
   if (name === 'xxd' && (flag(/^-r/) || plain.length >= 2)) return '`xxd` here writes a file.';
   if (name === 'tree' && flag(/^-o/)) return '`tree -o` writes a file.';
   if (name === 'file' && flag(/^-C$/)) return '`file -C` writes a file.';
+  if (name === 'mdls' && flag(/^--?p/)) return '`mdls -plist` writes a file.';
   if ((name === 'less' || name === 'more') && flag(/^(-[oO].*|--log-file(=.*)?|--LOG-FILE(=.*)?)$/)) return '`less` here writes a log file.';
   if (name === 'man' && flag(/^(-[PHt].*|--pager(=.*)?|--html(=.*)?)$/)) return '`man` here runs another program.';
   if ((name === 'rg' || name === 'ag') && flag(/^(--pre(-glob)?(=.*)?|--pager(=.*)?|--search-zip|-z)$/)) return `\`${name}\` here runs another program on each file.`;
@@ -281,11 +284,12 @@ const READ_ONLY_SUB = {
 // key in some other folder.
 const FILE_ARGS = new Set(['ls', 'mv', 'cp', 'ditto', 'open', 'stat', 'file', 'mdls']);
 // The one line a .key passes in (see checkSimple): one of FILE_ARGS, then words split by plain spaces, each quoted whole
-// ('...' or "..." holding nothing the shell changes: no $ ` \ ! or quote, no control character or other kind of space)
+// ('...' or "..." holding nothing the shell changes: no $ ` \ ! or quote (an apostrophe inside "..." is fine), no control
+// character or other kind of space)
 // or not at all (letters, digits and - _ . / + , : @, a ~ only alone or as ~/ in front), or 2>&1 or 2>/dev/null at the
 // end of a word list. So no ; & | ( ) { } < > # * ? [ = $ or new line: nothing runs before it or around it, no folder
 // change, no variable, alias, function or wildcard, and every word is the word the shell passes on.
-const SIMPLE = /^(?:ls|mv|cp|ditto|open|stat|file|mdls)(?: +(?:~\/[\p{L}\p{N}\p{M}_.\/+,:@-]*|~|[\p{L}\p{N}\p{M}_.\/+,:@-]+|'(?:[^\p{C}\p{Z}'"$`\\!]| )+'|"(?:[^\p{C}\p{Z}'"$`\\!]| )+"))*(?: +2>(?:&1|\/dev\/null))*$/u;
+const SIMPLE = /^(?:ls|mv|cp|ditto|open|stat|file|mdls)(?: +(?:~\/[\p{L}\p{N}\p{M}_.\/+,:@-]*|~|[\p{L}\p{N}\p{M}_.\/+,:@-]+|'(?:[^\p{C}\p{Z}'"$`\\!]| )+'|"(?:[^\p{C}\p{Z}"$`\\!]| )+"))*(?: +2>(?:&1|\/dev\/null))*$/u;
 // Whether the shell sees the same words as words(): no backslash (`a\ b.key` is one word to the shell, two here), each
 // one apart (not glued to a quoted part), quoted whole or not at all.
 const apart = (s) => !s.includes('\\') && [...s.matchAll(WORD)].every((m) => (m.index === 0 || /\s/.test(s[m.index - 1])) && (/^(["'])[\s\S]*\1$/.test(m[0]) || !/["']/.test(m[0])));
@@ -427,6 +431,13 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
     if (flags.length && flags.every((f) => f === '-n') && rest.length >= 1 && /^((\d+|\$)(,(\d+|\$))?|\/[^/;{}]*\/)p$/.test(rest[0])) return verdict(SAFE);
     return verdict(ASK);
   }
+  // mdls -plist FILE writes FILE: a yes first (see sideEffect), and never a file writing is blocked for.
+  if (name === 'mdls') {
+    const i = args.findIndex((a) => /^--?p/.test(a)), w = i >= 0 && args[i + 1] ? checkWrite(args[i + 1], home, { own: opts.own }) : null;
+    if (w?.level === BLOCK && !/^I only write files inside/.test(w.reason)) return verdict(BLOCK, w.reason);
+  }
+  // xargs takes names from what is piped in, which can't be checked first (find ~/certs | xargs cat).
+  if (pipeIn && ws.slice(0, ws.length - args.length - 1).some((w) => path.basename(w) === 'xargs')) return verdict(ASK, '`xargs` runs that on names it reads, which I can\'t check first.');
   if (READ_ONLY.has(name)) {
     const sub = READ_ONLY_SUB[name];
     if (sub && !sub.test(joined.trim())) return verdict(ASK);
@@ -452,6 +463,81 @@ function globHits(t, home, cwd) {
 // Files a command writes with > >> &>, quotes removed; /dev/null and 2>&1 style copies left out.
 const redirectTargets = (text) => [...text.matchAll(/(?:^|[^>])>{1,2}(?!&)\s*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g)]
   .map((m) => m[1].replace(/^(['"])([\s\S]*)\1$/, '$2')).filter((t) => t && t !== '/dev/null');
+
+// Whether a variable, $(...), `...` or {a,b} can make a word end in .key (or, for braces, name a secret) in bash or
+// zsh: server.ke${Z}y, server.$EXT, server.{key,txt}, server.k{a..z}y, zsh's $F:r. BLOCK when the text around it can
+// finish that name, ASK when the value could be any name, SAFE when none can. echo and printf only print. HOME, TMPDIR,
+// PWD, OLDPWD, USER, LOGNAME, PATH and SHELL are known (folders and names) unless the line sets them.
+const KNOWN_VAR = /^\$(?:\{(HOME|TMPDIR|PWD|OLDPWD|USER|LOGNAME|PATH|SHELL)\}|(HOME|TMPDIR|PWD|OLDPWD|USER|LOGNAME|PATH|SHELL)(?!\w))/;
+const endsKey = (t) => /\.key$/i.test(t) || '.key'.endsWith(t.toLowerCase());
+// Every name {a,b}, {1..9}, {a..z} (and zsh's {a-z}, read as each letter) can make; at most 2000.
+function braceAlts(w) {
+  const out = [], todo = [w];
+  while (todo.length) {
+    const x = todo.pop(), m = /\{([^{}]*)\}/.exec(x);
+    if (!m) { out.push(x); if (out.length > 2000) return ['.key']; continue; }
+    const body = m[1], n = /^-?\d+\.\.-?\d+(\.\.-?\d+)?$/.test(body), l = /^([a-zA-Z])\.\.([a-zA-Z])(\.\.-?\d+)?$/.exec(body);
+    const [lo, hi] = l ? [l[1], l[2]].map((c) => c.charCodeAt(0)).sort((a, b) => a - b) : [0, -1];
+    const alts = body.includes(',') ? body.split(',') : n ? ['0'] : l ? Array.from({ length: hi - lo + 1 }, (_, i) => String.fromCharCode(lo + i)) : ['\u0000' + body + '\u0001', ...body];
+    for (const a of alts) todo.push(x.slice(0, m.index) + a + x.slice(m.index + m[0].length));
+    if (todo.length > 2000) return ['.key'];
+  }
+  return out;
+}
+// The line with its single quotes read the way bash and zsh read them: '...' as written and $'...' decoded (\x2e is a
+// dot, marked with \u0002), the characters that expand in them shown as _; "..." and backslashes kept as typed.
+const ESC = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+function literal(s) {
+  let out = '', q = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\') { out += ch + (s[++i] ?? ''); continue; }
+    if (ch === '"') q = !q;
+    if (q || !(ch === "'" || ch === '$' && s[i + 1] === "'")) { out += ch; continue; }
+    const ansi = ch === '$';
+    let j = i + (ansi ? 2 : 1), text = '';
+    for (; j < s.length && s[j] !== "'"; j++) {
+      const m = ansi && s[j] === '\\' && /^\\(?:x([0-9a-f]{1,2})|u([0-9a-f]{1,4})|U([0-9a-f]{1,8})|([0-7]{1,3})|c(.)|(.))/is.exec(s.slice(j));
+      if (!m) { text += s[j]; continue; }
+      const h = m[1] ?? m[2] ?? m[3], cp = h ? parseInt(h, 16) : m[4] ? parseInt(m[4], 8) & 255 : m[5] ? m[5].charCodeAt(0) & 31 : -1;
+      text += cp >= 0 ? String.fromCodePoint(Math.min(cp, 0x10ffff)) : ESC[m[6]] ?? m[6];
+      j += m[0].length - 1;
+    }
+    out += (ansi ? '\u0002' : '') + text.replace(/[$`{}()\s'"\\]/g, '_');
+    i = j;
+  }
+  return out;
+}
+function builtKey(s) {
+  // A $(...), `...`, <(...) or >(...) is one unknown value, shown as ${_}.
+  let t = literal(s);
+  for (let i = 0, was = ''; i < 20 && was !== t; i++) { was = t; t = t.replace(/\$\(\([^()]*\)\)|[$<>]\([^()]*\)|`[^`]*`/g, '${_}'); }
+  let out = SAFE;
+  for (const p of splitCommand(t) ?? []) {
+    const name = program(words(p.text)).name;
+    for (const w of p.text.match(WORD) ?? []) {
+      const c = w.replace(/["\u0002]/g, '').replace(/\/+$/, '');
+      // $'...' can spell any name: what it spells is checked here (cat ~/server$'\x2ekey').
+      if (w.includes('\u0002') && (KEY_FILE.test(c) || SECRET.some((re) => re.test(c)))) return BLOCK;
+      const exps = [...c.matchAll(/\$[\w{(@*#?!$-]|`/g)].filter((m) => {
+        const k = c[m.index] === '$' && KNOWN_VAR.exec(c.slice(m.index)), v = k && (k[1] ?? k[2]);
+        return !v || new RegExp(`(^|[^\\w$\\{])${v}(?!\\w)`).test(s);
+      });
+      if (!exps.length) {
+        if (/\{(?!\})/.test(c) && braceAlts(c.replace(/\$\{\w+\}/g, '$X')).some((x) => KEY_FILE.test(x.replace(/\/+$/, '')) || SECRET.some((re) => re.test(x)))) return BLOCK;
+        continue;
+      }
+      // The plain text after the last one; a name right after $ belongs to it, and after : ~ = and the like (zsh's
+      // $F:r, $F:s/x/y/) what follows may too.
+      const run = /[\p{L}\p{N}_.\/+,@ -]*$/u.exec(c)[0], pre = c.slice(0, c.length - run.length);
+      const shut = (o, e) => c.split(o).length <= c.split(e).length;
+      const tail = pre.endsWith('$') ? run.replace(/^([A-Za-z_]\w*|\d)/, '') : (pre.endsWith('}') && shut('{', '}') || pre.endsWith(']') && shut('[', ']') || pre.endsWith(')') && shut('(', ')')) ? run : '';
+      if (tail ? endsKey(tail) : /\.(ke?)?(?=[$`{(])/i.test(c)) return BLOCK;
+      if (!tail && name !== 'echo' && name !== 'printf') out = ASK;
+    }
+  }
+  return out;
+}
 
 /** run_command. SAFE runs, ASK needs the user's yes, BLOCK never runs. `exists(path)`, if given, lets a redirect
  *  that makes a new file run like write_file making one; without it every redirect asks. */
@@ -485,6 +571,11 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   // A .key the shell would see once quotes and backslashes are gone, written so the words here aren't the shell's
   // (glued or empty quotes, a backslash, $'...': server.ke''y, serv"er.key"/Index): which file it is can't be checked.
   if (/\.key(?![\p{L}\p{N}_])/iu.test(s.replace(/\$(?=['"])|["'\\]/g, '')) && !apart(s)) return verdict(BLOCK, "I can't tell which file that .key is, so I never touch it.");
+  // A .key right before ) } ] , : ( = ` or a $ that expands sits inside something the shell expands or runs first
+  // ($(...), <(...), {a,b}, zsh's (e:...) glob qualifier): which file it names can't be checked.
+  if (/\.key(?:[)}\],:(=`]|\$[\w{(])/i.test(literal(s))) return verdict(BLOCK, "I can't tell which file that .key is, so I never touch it.");
+  const built = builtKey(s);
+  if (built === BLOCK) return verdict(BLOCK, "A variable, command or braces there can make a .key name, so I can't tell which file it is.");
   const simple = !nested && SIMPLE.test(s0);
   let level = SAFE, reason = '';
   // The folder each part runs in, so relative paths after a cd are checked where they really point. null: unknown.
@@ -510,6 +601,7 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   }
   // Command substitution and background jobs change things in ways the parts don't show.
   if (level === SAFE && (/\$\(|`/.test(s) || /(^|\s)&\s*$/.test(s))) level = ASK;
+  if (level === SAFE && built === ASK) { level = ASK; reason = "I can't tell which file a variable or command there names."; }
   return verdict(level, reason);
 }
 
