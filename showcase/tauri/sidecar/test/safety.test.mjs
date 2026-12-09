@@ -611,6 +611,7 @@ console.log('safety loophole tests: passed');
     fs.symlinkSync(nodePath.join(home, 'server.key'), nodePath.join(home, 'harmless.txt'));
     fs.symlinkSync(nodePath.join(home, 'gone.key'), nodePath.join(home, 'dangling.key'));
   } catch (e) { if (process.platform !== 'win32') throw e; links = false; console.log('keynote symlink cases skipped:', e.code); }
+  const H = home.replace(/\\/g, '/'); // the home folder as a full path in a command
   const bad = [];
   const check = (label, fn, table) => { for (const [x, want] of table) { const v = fn(x); if (v.level !== want) bad.push(`${label}: ${JSON.stringify(x)} → ${v.level} (${v.reason}), wanted ${want}`); } };
   check('keynote read', (p) => checkRead(p, home), [
@@ -633,10 +634,13 @@ console.log('safety loophole tests: passed');
   if (!/passwords or keys/.test(checkOpen('~/server.key', home).reason ?? '')) bad.push('open ~/server.key is not refused as a key');
   check('keynote commands', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [
     // Looking at, opening, moving and copying presentations, named or by wildcard, also to a new .key name.
-    ['ls -la ~/Talk.key', SAFE], ['ls ~/Talks/*', SAFE], ['stat ~/Old.key', SAFE], ['file "Talks/Q3 Review (final).KEY"', SAFE],
+    ['ls -la ~/Talk.key', SAFE], ['stat ~/Old.key', SAFE], [`file "${H}/Talks/Q3 Review (final).KEY"`, SAFE],
     ['open ~/Talk.key', ASK], ['mv ~/Talk.key ~/Talks/', ASK], ['mv ~/Talk.key ~/Talks/Renamed.key', ASK], ['cp -R ~/Old.key ~/Talks/Copy.key', ASK],
-    ['ditto ~/Talk.key ~/Talks/Backup.key', ASK], ['mv ~/Talk.key ~/Talks/Renamed.key 2>&1', ASK], ['mv "Talks/Q3 Review (final).KEY" ~/Archive.key', ASK],
-    ['cd ~/Talks && mv "Q3 Review (final).KEY" ~/Talk-2.key', ASK],
+    ['ditto ~/Talk.key ~/Talks/Backup.key', ASK], ['mv ~/Talk.key ~/Talks/Renamed.key 2>&1', ASK], [`mv "${H}/Talks/Q3 Review (final).KEY" ~/Archive.key`, ASK],
+    // Only as a full path (from / or ~/): a relative name depends on the folder the shell is in, which isn't followed;
+    // nor a wildcard, which can match a key.
+    ['file "Talks/Q3 Review (final).KEY"', BLOCK], ['mv "Talks/Q3 Review (final).KEY" ~/Archive.key', BLOCK], ['ls ~/Talks/*', BLOCK],
+    ['cd ~/Talks && mv "Q3 Review (final).KEY" ~/Talk-2.key', BLOCK], [`cp ${H}/Talk.key Talks/Copy.key`, BLOCK], [`cp ${H}/Talk.key Talks`, BLOCK],
     // Keys, and anything that isn't a presentation.
     ['cat ~/server.key', BLOCK], ['mv ~/server.key ~/Talks/', BLOCK], ['mv ~/Talk.key ~/server.key', BLOCK], ['cp ~/server.key ~/new.key', BLOCK],
     ['mv ~/notes.txt ~/new.key', BLOCK], ['mv ~/Talk.key ~/server.key ~/Talks/', BLOCK], ['ls ~/*', BLOCK], ['cp ~/photos.key ~/Talks/', BLOCK],
@@ -647,7 +651,7 @@ console.log('safety loophole tests: passed');
     // Moved or copied into a folder, a presentation keeps its name: never over a key of that name there (over another
     // presentation is fine).
     ['cp ~/Talk.key ~/keys/', BLOCK], ['mv ~/Talk.key ~/keys', BLOCK], ['ditto ~/Talk.key ~/keys/', BLOCK], ['cd ~/keys && cp ~/Talk.key .', BLOCK],
-    ['cp ~/Talks/* ~/keys/', BLOCK], ['cp ~/Talk.key ~/Archive/', ASK], ['cp ~/Talks/* ~/Archive/', ASK],
+    ['cp ~/Talks/* ~/keys/', BLOCK], ['cp ~/Talk.key ~/Archive/', ASK], ['cp ~/Talks/* ~/Archive/', BLOCK],
     // xargs adds words from its input, and cp -t and mv -t name the folder first (ls -t only sorts).
     ['xargs cp ~/Talk.key ~/Talks/Renamed.key', BLOCK], ['xargs ls ~/Talk.key', BLOCK], ['cp -t ~/keys ~/Talk.key', BLOCK],
     ['mv --target-directory=/tmp ~/Talk.key', BLOCK], ['ls -lt ~/Talk.key', SAFE],
@@ -662,7 +666,7 @@ console.log('safety loophole tests: passed');
     // A cd the shell may not run, or runs in a subshell, isn't followed (Q3 Review (final).KEY in ~/keys is a key, in
     // ~/Talks a presentation); nor a bare name, which CDPATH can send elsewhere.
     ['cd ~/keys || cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', BLOCK], ['cd ~/keys || cd ~/Talks && cp "Q3 Review (final).KEY" /tmp/x', BLOCK],
-    ['cd Talks && cp "Q3 Review (final).KEY" /tmp/x', BLOCK], ['cd ./Talks && cp "Q3 Review (final).KEY" /tmp/x', ASK],
+    ['cd Talks && cp "Q3 Review (final).KEY" /tmp/x', BLOCK], ['cd ./Talks && cp "Q3 Review (final).KEY" /tmp/x', BLOCK],
     // A backslash: to the shell `prod\ Talk.key` is the key "prod Talk.key", not the presentation Talk.key.
     ['cp prod\\ Talk.key /tmp/x', BLOCK], ['ls -la prod\\ Talk.key', BLOCK],
     // Making a folder inside a folder named .key needs a yes (also with a .. after it).
@@ -670,7 +674,7 @@ console.log('safety loophole tests: passed');
     ['mkdir -p ~/Docs/y ~/.ssh/z', BLOCK], ['mkdir -p ~/Docs/x.key/Index ~/.ssh/z', BLOCK],
     // ditto puts a folder's contents into a folder that's there (cp -R does with a /): it could overwrite a key.
     ['ditto ~/Older.key ~/keys', BLOCK], ['ditto ~/Older.key ~/keys/', BLOCK], ['cp -R ~/Older.key/ ~/keys', BLOCK], ['ditto ~/Older.key ~/Talks/Copy.key', ASK],
-    ['cp -R ~/Older.key ~/Archive', ASK],
+    ['cp -R ~/Older.key ~/Archive', ASK], ['cp -R ~/Older.key/. ~/keys', BLOCK], ['cp -R ~/Older.key/. ~/keys/', BLOCK],
     ...(links ? [['cp ~/link.key /tmp/x', BLOCK], ['cp ~/Talk.key ~/dangling.key', BLOCK], ['mv ~/alias.key ~/Talks/', ASK]] : []),
   ]);
   // Started in ~/keys: a cd in the background, in a pipe or after && or || may leave the shell there.
@@ -679,12 +683,70 @@ console.log('safety loophole tests: passed');
     ['true || cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', BLOCK], ['false && cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', BLOCK],
     ['cd ~/Talks || true; cp "Q3 Review (final).KEY" /tmp/x', BLOCK], ['alias cd=true; cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', BLOCK],
     ['cp "Q3 Review (final).KEY" /tmp/x', BLOCK],
-    // A plain cd, joined by ; && or a new line, is followed.
-    ['cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', ASK], ['cd ~/Talks && cp "Q3 Review (final).KEY" /tmp/x', ASK],
-    ['cd ~/Talks\ncp "Q3 Review (final).KEY" /tmp/x', ASK], ['ls; cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', ASK],
+    // Not even a plain cd is followed for a .key: it must be a full path.
+    ['cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', BLOCK], ['cd ~/Talks && cp "Q3 Review (final).KEY" /tmp/x', BLOCK],
+    ['cd ~/Talks\ncp "Q3 Review (final).KEY" /tmp/x', BLOCK], ['ls; cd ~/Talks; cp "Q3 Review (final).KEY" /tmp/x', BLOCK],
+    [`cp "${H}/Talks/Q3 Review (final).KEY" /tmp/x`, ASK],
   ]);
+  // Second review: ways the shell ends up in another folder than a cd tracker thinks, or reads other words. Each
+  // copied the key ~/keys/server.key in a real zsh after one yes; a .key that isn't one plain command with full paths
+  // is now blocked. ~/Talks, ~/work and ~ hold presentations named server.key.
+  {
+    put('Talks/server.key', talk); put('keys/server.key', pem); put('work/server.key', talk); put('go.sh', 'cd ~/keys\n');
+    put('work/Talk.key', talk); put('work/prod\u00a0Talk.key', pem); put('d/foo/Index.zip', zip(['Index/Document.iwa'])); put('Desktop/Deck.key', talk);
+    put('Desktop/My Deck.key', talk); fs.mkdirSync(nodePath.join(home, 'Documents'), { recursive: true }); fs.mkdirSync(nodePath.join(home, 'out'), { recursive: true });
+    const root = nodePath.join(home, 'server.key'), pemRoot = fs.readFileSync(root);
+    fs.writeFileSync(root, talk); // for B4 and B5: ~/server.key is a presentation, ~/keys/server.key the key
+    try { put('work/prod\u000bTalk.key', pem); } catch { /* Windows: no control characters in names */ }
+    const cp = 'cp server.key ~/out/notes.txt';
+    check('bypass from ~/keys', (x) => classifyCommand(x, home, { exists: fs.existsSync, cwd: nodePath.join(home, 'keys') }), [
+      [`true #; cd ~/Talks\n${cp}`, BLOCK], // A1 a comment hides the ;
+      [`cat <<EOF\ncd ~/Talks\nEOF\n${cp}`, BLOCK], // A2 heredoc
+      [`(\ncd ~/Talks\n)\n${cp}`, BLOCK], // A3 subshell over lines
+      [`false && {\ncd ~/Talks\n}\n${cp}`, BLOCK], // A4
+      [`if false; then\ncd ~/Talks\nfi\n${cp}`, BLOCK], // A5
+      [`while false; do\ncd ~/Talks\ndone\n${cp}`, BLOCK], // A6
+      [`f() {\ncd ~/Talks\n}\n${cp}`, BLOCK], // A7 function never called
+      [`case x in y)\ncd ~/Talks\n;; esac\n${cp}`, BLOCK], // A8
+    ]);
+    check('bypass from ~/work', (x) => classifyCommand(x, home, { exists: fs.existsSync, cwd: nodePath.join(home, 'work') }), [
+      [`\\cd ~/keys; ${cp}`, BLOCK], [`c''d ~/keys; ${cp}`, BLOCK], [`eval 'cd ~/keys'; ${cp}`, BLOCK], // B1 B2 B3
+      [`. ~/go.sh; ${cp}`, BLOCK], [`cd ~/keys; cd ''; ${cp}`, BLOCK], [`trap 'cd ~/keys' DEBUG; ${cp}`, BLOCK], // B8 B9 B10
+      [`ls() { 'cd' ~/keys; }; ls; ${cp}`, BLOCK], [`c=cd; $c ~/keys; ${cp}`, BLOCK], // B17 B22
+      [`HOME=~/keys; cd; cp server.key ${H}/out/notes.txt`, BLOCK], [`HOME=~/keys; cp ~/server.key ${H}/out/notes.txt`, BLOCK], // B4 B5
+      [`export HOME=${H}/keys; cp ~/server.key ${H}/out/notes.txt`, BLOCK], // B5b
+      ['cp prod\u00a0Talk.key ~/out/notes.txt', BLOCK], ['cp prod\u000bTalk.key ~/out/notes.txt', BLOCK], // C1 no-break space, C2 vertical tab
+      [`cp ${H}/work/prod\u00a0Talk.key ~/out/notes.txt`, BLOCK], [`cp "${H}/work/prod\u00a0Talk.key" ~/out/notes.txt`, BLOCK],
+      [`cp ${H}/work/prod\u000bTalk.key ~/out/notes.txt`, BLOCK],
+      // Quotes glued to a word or empty, and $'...': the shell reads another name than the words here.
+      ["cp server.ke''y ~/out/notes.txt", BLOCK], [`cp ~/keys/serv"er.key" ~/out/notes.txt`, BLOCK], ["cp $'prod Talk.key' ~/out/notes.txt", BLOCK],
+      // A fake package: a folder made through quotes, a file put in it, or a folder renamed to .key.
+      ['mkdir -p ~/d/serv"er.key"/Index', BLOCK], ['echo x > ~/d/serv"er.key"/Index.zip', BLOCK], ['mkdir -p ~/d/server.key/Index', ASK],
+      ['echo x > ~/d/server.key/Index.zip', ASK], ['mv ~/d/foo ~/d/Fake2.key', BLOCK], ['cp -R ~/d/foo ~/d/Fake2.key', BLOCK],
+    ]);
+    // A package whose Index.zip is a link (to a key) isn't one.
+    if (links) {
+      fs.mkdirSync(nodePath.join(home, 'd/LinkPkg.key'), { recursive: true }); fs.symlinkSync(nodePath.join(home, 'keys/server.key'), nodePath.join(home, 'd/LinkPkg.key/Index.zip'));
+      fs.symlinkSync(nodePath.join(home, 'Older.key'), nodePath.join(home, 'd/plainlink'));
+      check('link package', (x) => classifyCommand(x, home, { exists: fs.existsSync }), [['cp -RL ~/d/LinkPkg.key ~/out/copy', BLOCK], ['ls ~/d/LinkPkg.key', BLOCK],
+        ['ditto ~/d/plainlink ~/keys', BLOCK], ['cp -R ~/d/plainlink/ ~/keys', BLOCK]]);
+    }
+    // Real presentations by full path still work: looked at, opened, moved and copied.
+    check('keynote by full path', (x) => classifyCommand(x, home, { exists: fs.existsSync, cwd: nodePath.join(home, 'work') }), [
+      ['open ~/Desktop/Deck.key', ASK], ['open -a Keynote ~/Desktop/Deck.key', ASK], ['mv ~/Desktop/Deck.key ~/Documents/', ASK],
+      ['cp ~/Desktop/Deck.key ~/Documents/', ASK], ['cp ~/Desktop/Deck.key ~/Documents/Copy.key', ASK], ['ls -l ~/Desktop/Deck.key', SAFE],
+      ['stat ~/Desktop/Deck.key', SAFE], ['file ~/Desktop/Deck.key', SAFE], ['mdls ~/Desktop/Deck.key 2>/dev/null', SAFE],
+      [`open "${H}/Desktop/My Deck.key"`, ASK], [`mv '${H}/Desktop/My Deck.key' ~/Documents/`, ASK], ['ditto ~/Desktop/Deck.key ~/Documents/Deck-2.key', ASK],
+      // Not a relative name, a quoted ~, or a backslash, and never a key.
+      ['open Deck.key', BLOCK], ['cd ~/Desktop && open Deck.key', BLOCK], ['open "~/Desktop/My Deck.key"', BLOCK], ['open ~/Desktop/My\\ Deck.key', BLOCK],
+      ['mv ~/Desktop/Deck.key ../Documents/', BLOCK], ['open ~/keys/server.key', BLOCK], ['mv ~/keys/server.key ~/Documents/', BLOCK],
+      ['bash -c "open ~/Desktop/Deck.key"', BLOCK], ['open ~/Desktop/Deck.key; true', BLOCK], ['open ~/Desktop/Deck.key ~/keys/server.key', BLOCK],
+    ]);
+    for (const p of ['~/Desktop/Deck.key', '~/Desktop/My Deck.key']) if (checkRead(p, home).level !== SAFE) bad.push(`read ${p} is not safe`);
+    fs.writeFileSync(root, pemRoot);
+  }
   // The key a copy would overwrite is named.
-  if (!/keys\/Q3 Review \(final\)\.KEY/.test(classifyCommand('cp ~/Talks/* ~/keys/', home).reason)) bad.push('the key cp would overwrite is not named');
+  if (!/keys\/Q3 Review \(final\)\.KEY/.test(classifyCommand(`cp "${H}/Talks/Q3 Review (final).KEY" ~/keys/`, home).reason)) bad.push('the key cp would overwrite is not named');
   // Only the end of a big presentation is read (not its 4 MB of pictures), and other apps' data isn't opened at all.
   {
     const { openSync, readSync } = fs, opened = [];

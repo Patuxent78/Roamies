@@ -79,7 +79,7 @@ function realOf(abs, depth = 0) {
 const samePath = (a, b) => { const k = (p) => (process.platform === 'win32' ? p.replace(/^[a-z]:(?=\/)/i, '').toLowerCase() : p); return k(a) === k(b); };
 const bothOf = (abs) => { const r = realOf(abs); return samePath(r, abs) ? [abs] : [abs, r]; };
 // A Keynote presentation: a zip whose list of files has Keynote's Index/*.iwa in it, or (saved the older way) a
-// folder holding Index.zip or Index/Document.iwa (making one needs a yes: see checkWrite). A key never is one: PEM is
+// folder holding Index.zip or Index/Document.iwa, not links (making one needs a yes: see checkWrite and checkSimple). A key never is one: PEM is
 // text, DER and PKCS#12 aren't zips. Reads 4 bytes, the zip's last 64 KB and at most 1 MB of its list. Other apps'
 // data isn't opened to check (macOS privacy prompts), and a file iCloud hasn't downloaded (no blocks on disk yet)
 // isn't fetched just for this.
@@ -87,7 +87,7 @@ function isKeynote(p) {
   let fd;
   try {
     if (PRIVATE.some((re) => re.test(p))) return false;
-    const st = fs.statSync(p), has = (n, dir) => { try { const s = fs.statSync(path.join(p, n)); return dir ? s.isDirectory() : s.isFile(); } catch { return false; } };
+    const st = fs.statSync(p), has = (n, dir) => { try { const s = fs.lstatSync(path.join(p, n)); return dir ? s.isDirectory() : s.isFile(); } catch { return false; } };
     if (st.isDirectory()) return has('Index.zip', false) || has('Index/Document.iwa', false);
     if (!st.isFile() || (process.platform === 'darwin' && st.blocks === 0)) return false;
     fd = fs.openSync(p, 'r');
@@ -189,11 +189,9 @@ export function splitCommand(cmd) {
     // 2>&1, <&3 and &>file are redirects, not "run in the background".
     if (c === '&' && (cmd[i - 1] === '>' || cmd[i - 1] === '<' || (cmd[i + 1] === '>' && cmd[i - 1] !== '&'))) { cur += c; continue; }
     if (c === ';' || c === '\n' || c === '|' || c === '&') {
-      // end: what joins it to the next part (; && || | &; a newline counts as ;).
-      const end = (c === '|' || c === '&') && cmd[i + 1] === c ? c + c : c === '\n' ? ';' : c;
-      if (cur.trim()) parts.push({ text: cur.trim(), pipeIn: false, end });
+      if (cur.trim()) parts.push({ text: cur.trim(), pipeIn: false });
       cur = '';
-      if (end.length === 2) i++;
+      if ((c === '|' || c === '&') && cmd[i + 1] === c) i++;
       else if (c === '|') parts.push({ pipe: true });
       continue;
     }
@@ -282,6 +280,12 @@ const READ_ONLY_SUB = {
 // leaves out). Others can take a name as a pattern (find -name, grep --include, du -I, rsync, tar, zip) that matches a
 // key in some other folder.
 const FILE_ARGS = new Set(['ls', 'mv', 'cp', 'ditto', 'open', 'stat', 'file', 'mdls']);
+// The one line a .key passes in (see checkSimple): one of FILE_ARGS, then words split by plain spaces, each quoted whole
+// ('...' or "..." holding nothing the shell changes: no $ ` \ ! or quote, no control character or other kind of space)
+// or not at all (letters, digits and - _ . / + , : @, a ~ only alone or as ~/ in front), or 2>&1 or 2>/dev/null at the
+// end of a word list. So no ; & | ( ) { } < > # * ? [ = $ or new line: nothing runs before it or around it, no folder
+// change, no variable, alias, function or wildcard, and every word is the word the shell passes on.
+const SIMPLE = /^(?:ls|mv|cp|ditto|open|stat|file|mdls)(?: +(?:~\/[\p{L}\p{N}\p{M}_.\/+,:@-]*|~|[\p{L}\p{N}\p{M}_.\/+,:@-]+|'(?:[^\p{C}\p{Z}'"$`\\!]| )+'|"(?:[^\p{C}\p{Z}'"$`\\!]| )+"))*(?: +2>(?:&1|\/dev\/null))*$/u;
 // Whether the shell sees the same words as words(): no backslash (`a\ b.key` is one word to the shell, two here), each
 // one apart (not glued to a quoted part), quoted whole or not at all.
 const apart = (s) => !s.includes('\\') && [...s.matchAll(WORD)].every((m) => (m.index === 0 || /\s/.test(s[m.index - 1])) && (/^(["'])[\s\S]*\1$/.test(m[0]) || !/["']/.test(m[0])));
@@ -321,7 +325,7 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   if (pipeIn && SHELLS.has(name)) return verdict(BLOCK, `piping into \`${name}\` runs code that hasn't been checked (like a downloaded script).`);
   if (SHELLS.has(name) && /(^|\s)-(c|e)\b/.test(joined) && !READ_ONLY_SUB[name]?.test(joined)) {
     const inner = joined.replace(/^.*?-(c|e)\s+/, '');
-    const v = classifyCommand(inner, home, { cwd, own: opts.own, sure: opts.sure !== false });
+    const v = classifyCommand(inner, home, { cwd, own: opts.own, nested: true });
     return v.level === SAFE ? verdict(ASK) : v;
   }
   if (['eval', 'source', '.'].includes(name)) return verdict(ASK);
@@ -357,17 +361,20 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   }
   // Any path that looks like a secret, in any command, means no: also where a symlink leads, and every file a
   // wildcard would match (~/.ss*/id_* matches no rule as written, but the shell turns it into ~/.ssh/id_rsa).
-  // A .key passes only as a Keynote presentation, where the command takes its arguments as files (FILE_ARGS; not
-  // through xargs, which adds words from its input, nor with cp -t or mv -t, which name the folder first), the folder
-  // is sure and the word is the path the shell opens (asWritten); or as the new name presentations are moved or copied
-  // to, with nothing there yet.
-  const files = FILE_ARGS.has(name) && opts.sure !== false && apart(text) && !ws.slice(0, ws.length - args.length).some((w) => path.basename(w) === 'xargs')
-    && !(['mv', 'cp'].includes(name) && args.some((a) => /^(-[a-zA-Z]*t|--t)/.test(a)));
-  const raw = files ? (text.match(WORD) ?? []).slice(ws.length - args.length) : [], asIs = (i, glob) => files && asWritten(raw[i] ?? '', glob);
+  // A .key passes only as a Keynote presentation, in a line that is nothing but one plain command taking its arguments
+  // as files (opts.simple: see SIMPLE; not cp -t or mv -t, which name the folder first), written as a full path (from /
+  // or an unquoted ~/), so the folder the shell runs in never matters; or as the new name a presentation is moved or
+  // copied to, with nothing there yet. mv, cp and ditto must name every file and folder that way. Anything else with a
+  // .key in it is blocked as before.
+  const raw = opts.simple ? (text.match(WORD) ?? []).slice(ws.length - args.length) : [];
+  const full = (w) => { const s = w.replace(/^(['"])([\s\S]*)\1$/, '$2'); return asWritten(w) && (isAbs(s) || s === w && s.startsWith('~/')); };
+  const files = !!opts.simple && FILE_ARGS.has(name) && raw.length === args.length && !(['mv', 'cp'].includes(name) && args.some((a) => /^(-[a-zA-Z]*t|--t)/.test(a)))
+    && (!['mv', 'cp', 'ditto'].includes(name) || raw.every((w) => w.startsWith('-') || /^2>/.test(w) || full(w)));
+  const asIs = (i) => files && full(raw[i] ?? '');
   const plain = [...pathArgs.entries()].filter(([i, x]) => !x.startsWith('-') && !/^(\d*|&)[<>]/.test(args[i]));
   const keynote = ([i, x]) => asIs(i) && bothOf(norm(x, home)).every(isKeynote);
   const fresh = ([i, x]) => asIs(i) && bothOf(norm(x, home)).every((n) => { try { fs.lstatSync(n); return false; } catch (e) { return e.code === 'ENOENT'; } });
-  const renamed = ['mv', 'cp', 'ditto'].includes(name) && plain.length >= 2 && KEY_FILE.test(plain.at(-1)[1]) && plain.slice(0, -1).every(keynote) && fresh(plain.at(-1)) ? plain.at(-1)[0] : -1;
+  const renamed = ['mv', 'cp', 'ditto'].includes(name) && plain.length >= 2 && KEY_FILE.test(plain.at(-1)[1]) && plain.slice(0, -1).every((e) => KEY_FILE.test(e[1]) && keynote(e)) && fresh(plain.at(-1)) ? plain.at(-1)[0] : -1;
   // Moved or copied into a folder, a presentation keeps its name there: that must be free or another presentation,
   // never a key it would overwrite. Returns that key's path, or null.
   const into = ['mv', 'cp', 'ditto'].includes(name) && plain.length >= 2 ? norm(plain.at(-1)[1], home) : null;
@@ -379,9 +386,9 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
     return keyFile(bothOf(n)) ? n : null;
   };
   // ditto copies a folder's contents into a folder that's already there (cp -R does with a / after it), so which files
-  // that overwrites can't be told from the names: a .key folder isn't copied that way.
+  // that overwrites can't be told from the names: a .key folder (also by a link, or as x.key/.) isn't copied that way.
   const isDir = (n) => { try { return fs.statSync(n).isDirectory(); } catch { return false; } };
-  const merges = (x) => !!into && (name === 'ditto' || name === 'cp' && /\/$/.test(x)) && KEY_FILE.test(norm(x, home)) && isDir(norm(x, home)) && isDir(into)
+  const merges = (x) => !!into && (name === 'ditto' || name === 'cp' && /\/\.?$/.test(x)) && bothOf(norm(x, home)).some((n) => KEY_FILE.test(n)) && isDir(norm(x, home)) && isDir(into)
     && norm(x, home) !== into;
   const merged = (x) => verdict(BLOCK, `${name} would put what is in ${x} into ${plain.at(-1)[1]}, which is already there, so I can't tell which files it overwrites.`);
   for (const [i, a] of pathArgs.entries()) {
@@ -397,7 +404,7 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
     if (/[*?[]/.test(t)) {
       const hits = globHits(t, home, cwd);
       if (hits === null) return verdict(ASK, `I can't tell which files ${t} would match.`);
-      if (hits.some((h) => isSecret(h, t === a && asIs(i, true)))) return verdict(BLOCK, `${t} matches files with passwords or keys, so I never touch it.`);
+      if (hits.some((h) => isSecret(h))) return verdict(BLOCK, `${t} matches files with passwords or keys, so I never touch it.`);
       const hit = hits.map(clobbers).find(Boolean);
       if (hit) return verdict(BLOCK, `${hit} holds passwords or keys, so I never touch it.`);
       const m = hits.find(merges);
@@ -460,9 +467,9 @@ function unrollLoop(s) {
   return pre + vals.map((x) => body.replace(new RegExp(`\\$\\{?${v}\\}?(?!\\w)`, 'g'), x)).join(' && ') + post;
 }
 
-/** `cwd`: the folder the command starts in (default home); `own`: the runner's own folder (see checkWrite); `sure`:
- *  false when that folder isn't certain (a shell inside a command, after a change of folder it couldn't follow). */
-export function classifyCommand(cmd, home, { exists, cwd: start = null, own = null, sure = true } = {}) {
+/** `cwd`: the folder the command starts in (default home); `own`: the runner's own folder (see checkWrite); `nested`:
+ *  it runs inside another command (bash -c), so it is never the plain line a .key passes in. */
+export function classifyCommand(cmd, home, { exists, cwd: start = null, own = null, nested = false } = {}) {
   home = slash(home);
   const s0 = String(cmd ?? '').trim();
   const s = unrollLoop(s0) ?? s0;
@@ -475,13 +482,15 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   if (/\b(curl|wget|fetch)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da|k|fi)?sh\b/.test(s) || /\bbase64\s+(-d|--decode|-D)\b[^|]*\|\s*(ba|z)?sh\b/.test(s)) return verdict(BLOCK, 'Downloading a script and running it straight away skips every check.');
   const parts = splitCommand(s);
   if (!parts) return verdict(ASK, "I couldn't read that command clearly.");
+  // A .key the shell would see once quotes and backslashes are gone, written so the words here aren't the shell's
+  // (glued or empty quotes, a backslash, $'...': server.ke''y, serv"er.key"/Index): which file it is can't be checked.
+  if (/\.key(?![\p{L}\p{N}_])/iu.test(s.replace(/\$(?=['"])|["'\\]/g, '')) && !apart(s)) return verdict(BLOCK, "I can't tell which file that .key is, so I never touch it.");
+  const simple = !nested && SIMPLE.test(s0);
   let level = SAFE, reason = '';
   // The folder each part runs in, so relative paths after a cd are checked where they really point. null: unknown.
-  // sure: every change of folder so far was a plain cd followed here (not pushd, or a cd inside ( ), { } or another
-  // command), so a relative .key is the file the shell opens.
-  let cwd = start ? norm(start, home) : home, prev = ';';
+  let cwd = start ? norm(start, home) : home;
   for (const p of parts) {
-    let v = checkSimple(p.text, p.pipeIn, home, cwd ?? home, { own, sure: sure && cwd != null });
+    let v = checkSimple(p.text, p.pipeIn, home, cwd ?? home, { own, simple });
     if (cwd == null && v.level === SAFE) v = verdict(ASK, "I can't tell which folder that runs in.");
     for (const r of redirectTargets(p.text)) {
       const t = /^~/.test(r) || isAbs(slash(r)) ? r : path.join(cwd ?? home, slash(r));
@@ -495,13 +504,7 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
       if (!t || t === '~') cwd = home;
       else if (cwd == null || /[$`*?]/.test(t) || t === '-') cwd = null;
       else cwd = norm(/^~/.test(t) || isAbs(slash(t)) ? t : path.join(cwd, slash(t)), home);
-      if (ws.length > 2 || /^-/.test(t ?? '') || !apart(p.text) || !asWritten((p.text.match(WORD) ?? [])[1] ?? '')) sure = false;
-      // Only a cd the shell surely runs, in this shell, before what follows: first or after ; (not after && or ||,
-      // which may skip it), and joined to the next part by ; or && (not ||, nor in a pipe or the background, which run
-      // it in a subshell). A bare name can be looked up in CDPATH instead, so the target starts with ~, / or ./.
-      if (prev !== ';' || ![';', '&&', undefined].includes(p.end) || (t && t !== '~' && !(/^~\//.test(t) || isAbs(slash(t)) || /^\.\.?(\/|$)/.test(t)))) sure = false;
-    } else if (/(^|[\s(){}])(cd|pushd|popd|chdir)(?=$|[\s(){};=])/.test(p.text)) sure = false;
-    prev = p.end;
+    }
     if (v.level === BLOCK) return v;
     if (v.level === ASK && level === SAFE) { level = ASK; reason = v.reason; }
   }
