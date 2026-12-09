@@ -576,7 +576,9 @@ console.log('safety loophole tests: passed');
 // Index/*.iwa, or the older package folder) can be read, listed, moved and copied, also to a new .key name; a key,
 // anything that only looks like a presentation, and anything that can't be checked stay blocked.
 {
-  const home = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), 'roamies-keynote-')));
+  // .native, like safety.mjs: on Windows the plain one keeps a short folder name (C:\Users\RUNNER~1), so every path
+  // here would have a second spelling and each presentation would be checked (and read) twice.
+  const home = fs.realpathSync.native(fs.mkdtempSync(nodePath.join(os.tmpdir(), 'roamies-keynote-')));
   const put = (n, data) => { fs.mkdirSync(nodePath.dirname(nodePath.join(home, n)), { recursive: true }); fs.writeFileSync(nodePath.join(home, n), data); };
   // A zip of empty files, stored as Keynote stores them: each file's header, then the list of files, then its end.
   // `pad`: that many bytes before the list, like a presentation's pictures and movies.
